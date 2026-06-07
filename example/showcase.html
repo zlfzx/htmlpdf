@@ -1,0 +1,534 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+/* === @page Rule — mengatur margin dan ukuran halaman dari CSS === */
+@page {
+    margin: 50pt;
+}
+
+/* === @media Rule — hanya berlaku untuk print === */
+@media print {
+    .no-print {
+        display: none;
+    }
+}
+
+/* === Global Styles === */
+body {
+    font-family: Helvetica, sans-serif;
+    font-size: 11pt;
+    color: #2c3e50;
+    line-height: 1.6;
+}
+
+h1 {
+    font-size: 22pt;
+    color: #1a1a2e;
+    border-bottom: 2px solid #3498db;
+    padding-bottom: 8px;
+    margin-bottom: 20px;
+}
+
+h2 {
+    font-size: 16pt;
+    color: #2980b9;
+    margin-top: 25px;
+    margin-bottom: 10px;
+}
+
+h3 {
+    font-size: 13pt;
+    color: #16213e;
+    margin-top: 15px;
+    margin-bottom: 8px;
+}
+
+p {
+    margin-bottom: 10px;
+}
+
+/* === Box / Card Styles === */
+.card {
+    background-color: #f8f9fa;
+    border: 1px solid #dee2e6;
+    padding: 15px;
+    margin: 15px 0;
+}
+
+.card-blue {
+    background-color: #e3f2fd;
+    border: 1px solid #90caf9;
+    padding: 15px;
+    margin: 15px 0;
+}
+
+.card-warning {
+    background-color: #fff3cd;
+    border: 1px solid #ffc107;
+    padding: 12px;
+    margin: 15px 0;
+}
+
+.card-success {
+    background-color: #d4edda;
+    border: 1px solid #28a745;
+    padding: 12px;
+    margin: 15px 0;
+}
+
+/* === Table Styles === */
+table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 15px 0;
+}
+
+th {
+    background-color: #2c3e50;
+    color: white;
+    padding: 10px;
+    text-align: left;
+    border: 1px solid #2c3e50;
+}
+
+td {
+    padding: 8px 10px;
+    border: 1px solid #dee2e6;
+}
+
+/* === List Styles === */
+ul, ol {
+    padding-left: 25px;
+    margin-bottom: 10px;
+}
+
+li {
+    margin-bottom: 4px;
+}
+
+/* === Typography === */
+.text-center {
+    text-align: center;
+}
+
+.text-right {
+    text-align: right;
+}
+
+.text-muted {
+    color: #6c757d;
+    font-size: 9pt;
+}
+
+code {
+    font-family: Courier, monospace;
+    background-color: #f1f3f5;
+    padding: 2px 4px;
+}
+
+/* === Page Break === */
+.page-break {
+    page-break-before: always;
+}
+
+/* === Separator === */
+.divider {
+    border-top: 1px dashed #adb5bd;
+    margin: 20px 0;
+}
+</style>
+</head>
+<body>
+
+<!-- ===== PAGE 1: COVER & INTRO ===== -->
+<h1>go-htmlpdf Feature Showcase</h1>
+<p>Dokumen ini mendemonstrasikan semua fitur yang didukung oleh library <strong>go-htmlpdf</strong> — konversi HTML+CSS ke PDF tanpa headless browser.</p>
+
+<div class="card-blue">
+    <h3>Tentang Library Ini</h3>
+    <p>Library ini bekerja mirip seperti <strong>dompdf</strong> di PHP. Pipeline-nya:</p>
+    <ol>
+        <li>Parse HTML menggunakan <code>golang.org/x/net/html</code></li>
+        <li>Parse CSS (selectors, cascade, specificity, inheritance)</li>
+        <li>Compute styles dan resolve cascade</li>
+        <li>Layout engine (block, inline, table, list)</li>
+        <li>Render ke PDF via <code>gofpdf</code></li>
+    </ol>
+</div>
+
+<!-- ===== SECTION: TYPOGRAPHY ===== -->
+<h2>1. Typography</h2>
+
+<h3>Font Styles</h3>
+<p>Text biasa, <strong>bold text</strong>, <em>italic text</em>, dan <u>underlined text</u>.</p>
+<p>Bisa juga <strong><em>bold italic</em></strong> dan <s>strikethrough</s>.</p>
+<p>Special characters: em dash — en dash – "curly quotes" dan 'single quotes'.</p>
+
+<h3>Text Alignment</h3>
+<p style="text-align: left;">Text rata kiri (default)</p>
+<p style="text-align: center;">Text rata tengah (text-align: center)</p>
+<p style="text-align: right;">Text rata kanan (text-align: right)</p>
+
+<h3>Font Families</h3>
+<p style="font-family: Helvetica;">Helvetica (sans-serif) — default font</p>
+<p style="font-family: Times;">Times (serif) — untuk dokumen formal</p>
+<p style="font-family: Courier;">Courier (monospace) — untuk code</p>
+
+<h3>Preformatted Text</h3>
+<pre>
+func main() {
+    converter := htmlpdf.NewDefault()
+    f, _ := os.Create("output.pdf")
+    converter.ConvertString(html, f)
+}
+</pre>
+
+<!-- ===== SECTION: BOX MODEL ===== -->
+<h2>2. Box Model</h2>
+<p>Setiap elemen mendukung margin, padding, dan border lengkap:</p>
+
+<div class="card">
+    <p><strong>Default Card</strong> — background #f8f9fa, border 1px solid, padding 15px.</p>
+</div>
+
+<div class="card-warning">
+    <p><strong>Warning Card</strong> — background kuning, border kuning tua.</p>
+</div>
+
+<div class="card-success">
+    <p><strong>Success Card</strong> — background hijau muda, border hijau.</p>
+</div>
+
+<div style="border: 2px dashed #e74c3c; padding: 10px; margin: 10px 0;">
+    <p>Box dengan <strong>dashed border</strong> merah (2px).</p>
+</div>
+
+<!-- ===== SECTION: LISTS ===== -->
+<h2>3. Lists</h2>
+
+<h3>Unordered List (Bullets)</h3>
+<ul>
+    <li><strong>Feature 1</strong> — Pure Go, tanpa dependency eksternal</li>
+    <li><strong>Feature 2</strong> — CSS cascade dengan specificity</li>
+    <li><strong>Feature 3</strong> — Auto page break</li>
+    <li><strong>Feature 4</strong> — Image embedding (URL, file, base64)</li>
+</ul>
+
+<h3>Ordered List (Numbers)</h3>
+<ol>
+    <li>Buat converter: <code>htmlpdf.NewDefault()</code></li>
+    <li>Siapkan HTML string atau file</li>
+    <li>Panggil <code>ConvertString(html, writer)</code></li>
+    <li>PDF tersedia di writer output</li>
+</ol>
+
+<!-- ===== PAGE 2: TABLES ===== -->
+<div class="page-break"></div>
+
+<h2>4. Tables</h2>
+
+<h3>Basic Table with Borders</h3>
+<table>
+    <thead>
+        <tr>
+            <th>Feature</th>
+            <th>Status</th>
+            <th>Description</th>
+        </tr>
+    </thead>
+    <tbody>
+        <tr>
+            <td>HTML Parsing</td>
+            <td>Done</td>
+            <td>Full document tree via x/net/html</td>
+        </tr>
+        <tr>
+            <td>CSS Parsing</td>
+            <td>Done</td>
+            <td>Selectors, cascade, @import, @media, @page</td>
+        </tr>
+        <tr>
+            <td>Layout Engine</td>
+            <td>Done</td>
+            <td>Block, inline, table, list, SVG</td>
+        </tr>
+        <tr>
+            <td>PDF Rendering</td>
+            <td>Done</td>
+            <td>Text, borders, backgrounds, images, SVG</td>
+        </tr>
+        <tr>
+            <td>Custom Fonts</td>
+            <td>Done</td>
+            <td>TTF embedding via RegisterFont()</td>
+        </tr>
+    </tbody>
+</table>
+
+<h3>Table with Colspan and Rowspan</h3>
+<table>
+    <tr>
+        <th colspan="4">Sales Report Q1 2024</th>
+    </tr>
+    <tr>
+        <th>Region</th>
+        <th>January</th>
+        <th>February</th>
+        <th>March</th>
+    </tr>
+    <tr>
+        <td rowspan="2">Asia Pacific</td>
+        <td>$120,000</td>
+        <td>$135,000</td>
+        <td>$142,000</td>
+    </tr>
+    <tr>
+        <td>$98,000</td>
+        <td>$105,000</td>
+        <td>$118,000</td>
+    </tr>
+    <tr>
+        <td>Europe</td>
+        <td colspan="2">$210,000 (combined)</td>
+        <td>$115,000</td>
+    </tr>
+</table>
+
+<h3>Table with Text Align and Vertical Align</h3>
+<table>
+    <tr>
+        <th style="text-align: left;">Left Align</th>
+        <th style="text-align: center;">Center Align</th>
+        <th style="text-align: right;">Right Align</th>
+    </tr>
+    <tr>
+        <td style="text-align: left;">Rata kiri</td>
+        <td style="text-align: center;">Rata tengah</td>
+        <td style="text-align: right;">Rata kanan</td>
+    </tr>
+    <tr>
+        <td style="vertical-align: top; height: 50px;">Top</td>
+        <td style="vertical-align: middle; text-align: center; height: 50px;">Middle + Center</td>
+        <td style="vertical-align: bottom; text-align: right; height: 50px;">Bottom + Right</td>
+    </tr>
+</table>
+
+<h3>HTML Presentational Attributes (Legacy)</h3>
+<p>Tabel di bawah menggunakan atribut HTML 4.0 (tanpa CSS):</p>
+<table border="1" cellpadding="8" cellspacing="0">
+    <tr>
+        <td align="left" bgcolor="#e8f5e9">Left + Green BG</td>
+        <td align="center" bgcolor="#e3f2fd">Center + Blue BG</td>
+        <td align="right" bgcolor="#fce4ec">Right + Pink BG</td>
+    </tr>
+    <tr>
+        <td width="33%">Width 33%</td>
+        <td width="33%">Width 33%</td>
+        <td width="34%">Width 34%</td>
+    </tr>
+</table>
+
+<!-- ===== SECTION: IMAGES ===== -->
+<h2>5. Images</h2>
+<p>Library mendukung image dari URL, file path, dan base64 data URI.</p>
+
+<h3>Image dari URL</h3>
+<p>Logo Google di bawah ini di-load langsung dari URL:</p>
+<img src="https://www.google.com/images/branding/googlelogo/2x/googlelogo_color_272x92dp.png" style="width: 180px;" />
+
+<h3>Image dari Base64</h3>
+<p>Contoh gambar base64 (kotak gradient):</p>
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAIAAAAC64paAAAAKklEQVR4nGP8z8BARGBiIBKMagYTMDIyEqOZiYmJiM4a1UwRGNVMHAAAM0QCFUlKKfwAAAAASUVORK5CYII=" style="width: 50px; height: 50px;" />
+
+<h3>Image dengan HTML Attributes</h3>
+<img src="https://www.google.com/images/branding/googlelogo/2x/googlelogo_color_272x92dp.png" width="150" height="50" hspace="10" />
+
+<!-- ===== PAGE 3: ADVANCED ===== -->
+<div class="page-break"></div>
+
+<h2>6. Colors</h2>
+
+<h3>Named Colors</h3>
+<p style="color: red;">Text merah (color: red)</p>
+<p style="color: blue;">Text biru (color: blue)</p>
+<p style="color: green;">Text hijau (color: green)</p>
+<p style="color: purple;">Text ungu (color: purple)</p>
+
+<h3>Hex Colors</h3>
+<p style="color: #e74c3c;">Hex #e74c3c</p>
+<p style="color: #2ecc71;">Hex #2ecc71</p>
+<p style="color: #3498db;">Hex #3498db</p>
+
+<h3>RGB Colors</h3>
+<p style="color: rgb(230, 126, 34);">RGB(230, 126, 34) — orange</p>
+<p style="color: rgb(142, 68, 173);">RGB(142, 68, 173) — purple</p>
+
+<h3>Background Colors</h3>
+<p style="background-color: #ffeb3b; padding: 5px;">Yellow background</p>
+<p style="background-color: #e1bee7; padding: 5px;">Purple background</p>
+<p style="background-color: #b2dfdb; padding: 5px;">Teal background</p>
+
+<div class="divider"></div>
+
+<h2>7. Page Breaks &amp; @page</h2>
+<p>Halaman ini (halaman 3) dimulai karena CSS <code>page-break-before: always</code>.</p>
+<p>Margin halaman di-override oleh CSS <code>@page { margin: 50pt; }</code>.</p>
+<p>Konten panjang yang melebihi satu halaman akan otomatis pindah ke halaman berikutnya.</p>
+
+<h2>8. @media Rules</h2>
+<div class="card">
+    <p>CSS <code>@media print</code> dan <code>@media all</code> diterapkan ke output PDF.</p>
+    <p>CSS <code>@media screen</code> diabaikan (karena output adalah print/PDF).</p>
+    <p class="no-print">Teks ini disembunyikan via @media print { .no-print { display: none } }</p>
+</div>
+
+<h2>9. CSS Selectors</h2>
+<div class="card">
+    <p>CSS selectors yang didukung:</p>
+    <ul>
+        <li><strong>Tag selector</strong> — <code>p { }</code>, <code>div { }</code></li>
+        <li><strong>Class selector</strong> — <code>.card { }</code></li>
+        <li><strong>ID selector</strong> — <code>#header { }</code></li>
+        <li><strong>Descendant</strong> — <code>div p { }</code></li>
+        <li><strong>Child</strong> — <code>ul > li { }</code></li>
+        <li><strong>Pseudo-class</strong> — <code>:first-child</code>, <code>:last-child</code></li>
+    </ul>
+</div>
+
+<h2>10. CSS Units</h2>
+<table>
+    <tr>
+        <th>Unit</th>
+        <th>Description</th>
+        <th>Example</th>
+    </tr>
+    <tr>
+        <td>px</td>
+        <td>Pixels (0.75pt at 96dpi)</td>
+        <td>font-size: 16px</td>
+    </tr>
+    <tr>
+        <td>pt</td>
+        <td>Points (1/72 inch)</td>
+        <td>font-size: 12pt</td>
+    </tr>
+    <tr>
+        <td>em</td>
+        <td>Relative to element font size</td>
+        <td>margin: 1.5em</td>
+    </tr>
+    <tr>
+        <td>%</td>
+        <td>Percentage of container</td>
+        <td>width: 50%</td>
+    </tr>
+    <tr>
+        <td>cm / mm</td>
+        <td>Centimeters / Millimeters</td>
+        <td>margin: 1cm</td>
+    </tr>
+    <tr>
+        <td>in</td>
+        <td>Inches (72pt)</td>
+        <td>margin: 0.5in</td>
+    </tr>
+</table>
+
+<!-- ===== PAGE 4: NEW FEATURES ===== -->
+<div class="page-break"></div>
+
+<h2>11. HTML Presentational Attributes</h2>
+<p>Library mendukung atribut HTML 4.0 presentational (legacy):</p>
+<table>
+    <tr>
+        <th>Attribute</th>
+        <th>Equivalent CSS</th>
+        <th>Elements</th>
+    </tr>
+    <tr>
+        <td>align</td>
+        <td>text-align</td>
+        <td>All elements</td>
+    </tr>
+    <tr>
+        <td>valign</td>
+        <td>vertical-align</td>
+        <td>td, th</td>
+    </tr>
+    <tr>
+        <td>bgcolor</td>
+        <td>background-color</td>
+        <td>All elements</td>
+    </tr>
+    <tr>
+        <td>width, height</td>
+        <td>width, height</td>
+        <td>table, td, th, img</td>
+    </tr>
+    <tr>
+        <td>border</td>
+        <td>border</td>
+        <td>table (propagates to cells)</td>
+    </tr>
+    <tr>
+        <td>cellpadding</td>
+        <td>padding on cells</td>
+        <td>table</td>
+    </tr>
+    <tr>
+        <td>cellspacing</td>
+        <td>border-spacing</td>
+        <td>table</td>
+    </tr>
+</table>
+
+<h3>Font Tag (Legacy)</h3>
+<p><font face="Times" size="5" color="#e74c3c">Font tag: Times, size 5, merah</font></p>
+<p><font face="Courier" size="3" color="#2980b9">Font tag: Courier, size 3, biru</font></p>
+
+<h2>12. External Stylesheets &amp; @import</h2>
+<div class="card-blue">
+    <p>Library mendukung loading CSS dari sumber eksternal:</p>
+    <ul>
+        <li><code>&lt;link rel="stylesheet" href="style.css"&gt;</code> — file lokal atau HTTP</li>
+        <li><code>@import "other.css";</code> — import di dalam CSS</li>
+        <li><code>@import url("https://example.com/style.css");</code> — import dari URL</li>
+    </ul>
+    <p>Import diproses secara rekursif dan di-resolve relatif terhadap base URL.</p>
+</div>
+
+<h2>13. Template Engine</h2>
+<div class="card">
+    <p>Library menyediakan integrasi dengan Go <code>html/template</code>:</p>
+    <pre>
+tmpl, _ := htmlpdf.NewTemplate(converter, "invoice", tmplStr)
+tmpl.RenderToFile(data, "output.pdf")
+    </pre>
+    <p>Cocok untuk generate invoice, report, sertifikat, dan dokumen dinamis lainnya.</p>
+</div>
+
+<div class="divider"></div>
+
+<h2>14. SVG Support</h2>
+<p>Library mendukung rendering inline SVG (basic shapes, path, text):</p>
+
+<svg width="300" height="120" viewBox="0 0 300 120">
+    <rect x="5" y="5" width="290" height="110" fill="none" stroke="#dee2e6" stroke-width="1"/>
+    <rect x="20" y="20" width="60" height="60" fill="#3498db" stroke="#2c3e50" stroke-width="2"/>
+    <circle cx="130" cy="50" r="30" fill="#e74c3c" stroke="#c0392b" stroke-width="2"/>
+    <ellipse cx="210" cy="50" rx="40" ry="25" fill="#2ecc71" stroke="#27ae60" stroke-width="2"/>
+    <line x1="260" y1="20" x2="290" y2="80" stroke="#9b59b6" stroke-width="3"/>
+    <polygon points="270,90 280,100 260,100" fill="#f39c12"/>
+    <text x="20" y="105" font-size="10">rect</text>
+    <text x="115" y="105" font-size="10">circle</text>
+    <text x="190" y="105" font-size="10">ellipse</text>
+</svg>
+
+<p>Elemen SVG yang didukung: <code>rect</code>, <code>circle</code>, <code>ellipse</code>, <code>line</code>, <code>polygon</code>, <code>polyline</code>, <code>path</code>, <code>text</code>, <code>g</code>.</p>
+
+<div class="divider"></div>
+<p class="text-center text-muted">Generated by go-htmlpdf — Pure Go HTML to PDF Converter</p>
+
+</body>
+</html>
