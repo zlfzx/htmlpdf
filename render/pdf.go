@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/jung-kurt/gofpdf"
+	"codeberg.org/go-pdf/fpdf"
 	"github.com/zlfzx/htmlpdf/font"
 	"github.com/zlfzx/htmlpdf/layout"
 	"github.com/zlfzx/htmlpdf/style"
@@ -33,7 +33,7 @@ type Config struct {
 // PDFRenderer renders a layout tree to PDF.
 type PDFRenderer struct {
 	cfg        Config
-	pdf        *gofpdf.Fpdf
+	pdf        *fpdf.Fpdf
 	pageNum    int
 	imgCounter int
 	// Page tracking for auto page break
@@ -62,10 +62,10 @@ func (r *PDFRenderer) Render(root *layout.Box, w io.Writer) error {
 	marginLeftMM := r.cfg.MarginLeft * pt2mm
 	marginRightMM := r.cfg.MarginRight * pt2mm
 
-	r.pdf = gofpdf.NewCustom(&gofpdf.InitType{
+	r.pdf = fpdf.NewCustom(&fpdf.InitType{
 		OrientationStr: "P",
 		UnitStr:        "mm",
-		Size: gofpdf.SizeType{
+		Size: fpdf.SizeType{
 			Wd: pageWidthMM,
 			Ht: pageHeightMM,
 		},
@@ -88,7 +88,7 @@ func (r *PDFRenderer) Render(root *layout.Box, w io.Writer) error {
 	// Calculate total number of pages needed and pre-create them all.
 	// This allows random-access page rendering (needed for split table cells).
 	totalEffectiveHeight := r.effectiveY(root.Height)
-	totalPages := int(totalEffectiveHeight/r.pageContentHeight) + 1
+	totalPages := r.pageIndex(totalEffectiveHeight) + 1
 	if totalPages < 1 {
 		totalPages = 1
 	}
@@ -105,7 +105,6 @@ func (r *PDFRenderer) Render(root *layout.Box, w io.Writer) error {
 	// Render all boxes. Layout coordinates are relative to (0,0) of the content area.
 	// We offset by MarginLeft and MarginTop when rendering.
 	r.renderBox(root)
-
 	return r.pdf.Output(w)
 }
 
@@ -130,6 +129,18 @@ func (r *PDFRenderer) collectPageBreaks(box *layout.Box) {
 	}
 }
 
+// pageIndex returns the 0-based page index for a given effective Y coordinate.
+// Uses a small epsilon to avoid floating point boundary issues where a Y value
+// like 1483.79 with pageHeight=741.89 could give localY slightly > pageHeight.
+func (r *PDFRenderer) pageIndex(effectiveY float64) int {
+	const epsilon = 0.5
+	idx := int((effectiveY + epsilon) / r.pageContentHeight)
+	if idx < 0 {
+		return 0
+	}
+	return idx
+}
+
 // toPageX converts a layout X coordinate to mm on the page.
 func (r *PDFRenderer) toPageX(x float64) float64 {
 	return (r.cfg.MarginLeft + x) * pt2mm
@@ -140,14 +151,15 @@ func (r *PDFRenderer) toPageX(x float64) float64 {
 func (r *PDFRenderer) toPageY(y float64) float64 {
 	effectiveY := r.effectiveY(y)
 
-	// Now effectiveY is the adjusted Y with page breaks accounted for.
-	pageIdx := int(effectiveY / r.pageContentHeight)
+	pageIdx := r.pageIndex(effectiveY)
 	localY := effectiveY - float64(pageIdx)*r.pageContentHeight
+	if localY < 0 {
+		localY = 0
+	}
 
-	// Switch to the correct page (1-indexed in gofpdf)
+	// Switch to the correct page (1-indexed in fpdf)
 	targetPage := pageIdx + 1
 	if targetPage > r.pageNum {
-		// Need more pages than pre-allocated (shouldn't happen, but safety)
 		for r.pageNum < targetPage {
 			r.pdf.AddPage()
 			r.pageNum++
@@ -200,7 +212,17 @@ func (r *PDFRenderer) renderText(box *layout.Box) {
 
 	s := box.Style
 
-	// Setup font
+	fontSize := s.FontSize.ToPoints(12, r.cfg.ContentWidth)
+	if fontSize <= 0 {
+		fontSize = 12
+	}
+
+	// Resolve position FIRST so toPageY activates the correct page before
+	// SetFont/SetTextColor write their commands to the page stream.
+	x := r.toPageX(box.X)
+	y := r.toPageY(box.Y)
+
+	// Setup font (must come after toPageY so it targets the correct page)
 	fontFamily := font.MapFontFamily(s.FontFamily)
 	fontStyle := ""
 	if s.FontWeight >= 700 {
@@ -213,11 +235,6 @@ func (r *PDFRenderer) renderText(box *layout.Box) {
 		fontStyle += "U"
 	}
 
-	fontSize := s.FontSize.ToPoints(12, r.cfg.ContentWidth)
-	if fontSize <= 0 {
-		fontSize = 12
-	}
-
 	isCustom := r.cfg.FontManager != nil && r.cfg.FontManager.IsCustomFont(s.FontFamily)
 	if isCustom {
 		fontFamily = s.FontFamily
@@ -226,15 +243,11 @@ func (r *PDFRenderer) renderText(box *layout.Box) {
 	r.pdf.SetFont(fontFamily, fontStyle, fontSize)
 	r.pdf.SetTextColor(s.Color.R, s.Color.G, s.Color.B)
 
-	// Position
-	x := r.toPageX(box.X)
-	y := r.toPageY(box.Y)
-
 	// Translate text for built-in fonts (which only support WinAnsiEncoding).
 	// For custom UTF-8 fonts, use the text as-is.
 	text := box.Text
 	if !isCustom {
-		// Use gofpdf's built-in Unicode to WinAnsi (cp1252) translator.
+		// Use fpdf's built-in Unicode to WinAnsi (cp1252) translator.
 		// This handles em dash, en dash, curly quotes, etc.
 		text = r.unicodeTranslator(text)
 	}
@@ -265,20 +278,35 @@ func (r *PDFRenderer) renderImage(box *layout.Box) {
 
 	r.imgCounter++
 	imgName := fmt.Sprintf("img_%d", r.imgCounter)
-	reader := bytes.NewReader(box.ImageData.Data)
 
-	// Register and check for errors (gofpdf stores errors internally)
-	info := r.pdf.RegisterImageOptionsReader(imgName, gofpdf.ImageOptions{
-		ImageType: box.ImageData.Format,
-	}, reader)
+	// Use recover to handle any panics from malformed image data
+	// (some fpdf versions panic instead of returning an error for corrupt images)
+	var info *fpdf.ImageInfoType
+	func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				info = nil
+				// Reset any internal fpdf error state if possible
+				if r.pdf.Err() {
+					r.pdf.ClearError()
+				}
+			}
+		}()
+		reader := bytes.NewReader(box.ImageData.Data)
+		info = r.pdf.RegisterImageOptionsReader(imgName, fpdf.ImageOptions{
+			ImageType: box.ImageData.Format,
+		}, reader)
+	}()
 
 	if info == nil || r.pdf.Err() {
 		// Image registration failed — skip this image silently
-		r.pdf.ClearError()
+		if r.pdf.Err() {
+			r.pdf.ClearError()
+		}
 		return
 	}
 
-	r.pdf.ImageOptions(imgName, x, y, w, h, false, gofpdf.ImageOptions{
+	r.pdf.ImageOptions(imgName, x, y, w, h, false, fpdf.ImageOptions{
 		ImageType: box.ImageData.Format,
 	}, 0, "")
 
@@ -361,6 +389,7 @@ func (r *PDFRenderer) renderListItem(box *layout.Box) {
 			r.drawSquareBullet(markerX+1*pt2mm, markerY-fontSize*pt2mm*0.45, fontSize*0.3*pt2mm, s)
 		default:
 			// Numbered markers or other text markers — render as text
+			// toPageY already activated the correct page above via markerY calculation
 			fontFamily := font.MapFontFamily(s.FontFamily)
 			r.pdf.SetFont(fontFamily, "", fontSize)
 			r.pdf.SetTextColor(s.Color.R, s.Color.G, s.Color.B)
@@ -403,8 +432,8 @@ func (r *PDFRenderer) drawBoxDecoration(box *layout.Box) {
 	startPageY := r.effectiveY(bbY)
 	endPageY := r.effectiveY(bbY + bbH)
 
-	startPage := int(startPageY / r.pageContentHeight)
-	endPage := int(endPageY / r.pageContentHeight)
+	startPage := r.pageIndex(startPageY)
+	endPage := r.pageIndex(endPageY)
 
 	if startPage == endPage || bbH <= 0 {
 		// Box fits on a single page — render normally

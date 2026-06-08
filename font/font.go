@@ -6,14 +6,14 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/jung-kurt/gofpdf"
+	"codeberg.org/go-pdf/fpdf"
 )
 
 // Manager handles font registration and text measurement.
 type Manager struct {
 	mu            sync.RWMutex
 	customFonts   map[string]*FontDef
-	measurePDF    *gofpdf.Fpdf
+	measurePDF    *fpdf.Fpdf
 	defaultFamily string
 }
 
@@ -34,7 +34,7 @@ type FontStyle struct {
 // NewManager creates a new font manager.
 func NewManager(defaultFamily string) *Manager {
 	// Create a PDF instance just for measurement
-	pdf := gofpdf.New("P", "mm", "A4", "")
+	pdf := fpdf.New("P", "mm", "A4", "")
 	pdf.AddPage()
 
 	return &Manager{
@@ -177,7 +177,7 @@ func (m *Manager) SpaceWidth(family string, style FontStyle, sizePt float64) flo
 	return m.MeasureString(" ", family, style, sizePt)
 }
 
-// MapFontFamily maps CSS font families to gofpdf built-in font names.
+// MapFontFamily maps CSS font families to fpdf built-in font names.
 func MapFontFamily(family string) string {
 	lower := strings.ToLower(strings.TrimSpace(family))
 	switch lower {

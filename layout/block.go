@@ -145,13 +145,26 @@ func (ctx *layoutContext) layoutBlock(parent *Box, node *style.StyledNode, start
 
 	// Page break
 	if s.PageBreakBefore == "always" {
-		box.PageBreakBefore = true
-		// Record this page break position for table layout calculations
-		breakY := contentY - paddingTop - borderTop - marginTop
-		if breakY < 0 {
-			breakY = 0
+		// Jump startY to the next page boundary so layout places content
+		// at the correct position. Layout fully handles this — no pageBreakYs
+		// entry is needed and PageBreakBefore is NOT set on the box, so the
+		// renderer does not add any extra offset on top.
+		if ctx.cfg.ContainerHeight > 0 {
+			effY := ctx.effectivePageY(startY)
+			page := int(effY / ctx.cfg.ContainerHeight)
+			posOnPage := effY - float64(page)*ctx.cfg.ContainerHeight
+			if posOnPage > 0 {
+				// Push startY to the top of the next page in layout coordinates.
+				startY += ctx.cfg.ContainerHeight - posOnPage
+
+				// Recompute content position with the new startY
+				contentY = startY + marginTop + borderTop + paddingTop
+				box.X = startX + marginLeft + borderLeft + paddingLeft
+				box.Y = contentY
+			}
 		}
-		ctx.pageBreakYs = append(ctx.pageBreakYs, breakY)
+		// Do NOT set box.PageBreakBefore or append to pageBreakYs.
+		// Layout has already jumped startY, so no further adjustments needed.
 	}
 	if s.PageBreakAfter == "always" {
 		box.PageBreakAfter = true
@@ -395,37 +408,7 @@ func (ctx *layoutContext) layoutBlockChildren(parent *Box, node *style.StyledNod
 		prevChildCount := len(parent.Children)
 		prevCursorY := cursorY
 		cursorY = ctx.layoutBlock(parent, child, contentX, cursorY, containerWidth)
-
-		// After laying out a child block, check if it crosses a page boundary.
-		// If the block is small enough to fit on a single page and it crosses,
-		// shift it (and its descendants) to the top of the next page.
-		if ctx.cfg.ContainerHeight > 0 && len(parent.Children) > prevChildCount {
-			lastChild := parent.Children[len(parent.Children)-1]
-			totalH := lastChild.TotalHeight()
-
-			// Only avoid page breaks for blocks that fit on a single page
-			if totalH < ctx.cfg.ContainerHeight {
-				marginBoxY := lastChild.Y - lastChild.PaddingTop - lastChild.BorderTop - lastChild.MarginTop
-				marginBoxEnd := marginBoxY + totalH
-
-				effStart := ctx.effectivePageY(marginBoxY)
-				effEnd := ctx.effectivePageY(marginBoxEnd)
-
-				startPage := int(effStart / ctx.cfg.ContainerHeight)
-				endPage := int(effEnd / ctx.cfg.ContainerHeight)
-
-				if startPage != endPage {
-					// Block crosses page boundary — shift to next page
-					posOnPage := effStart - float64(startPage)*ctx.cfg.ContainerHeight
-					remaining := ctx.cfg.ContainerHeight - posOnPage
-					shift := remaining
-
-					// Remove the child, shift startY, and re-layout
-					parent.Children = parent.Children[:prevChildCount]
-					cursorY = ctx.layoutBlock(parent, child, contentX, prevCursorY+shift, containerWidth)
-				}
-			}
-		}
+		cursorY = ctx.avoidPageBreakForChild(parent, child, contentX, prevCursorY, containerWidth, prevChildCount, cursorY)
 	}
 	return cursorY
 }
@@ -463,32 +446,7 @@ func (ctx *layoutContext) layoutMixedContent(parent *Box, node *style.StyledNode
 			prevChildCount := len(parent.Children)
 			prevCursorY := cursorY
 			cursorY = ctx.layoutBlock(parent, child, contentX, cursorY, containerWidth)
-
-			// Check if the block crosses a page boundary and re-layout if needed
-			if ctx.cfg.ContainerHeight > 0 && len(parent.Children) > prevChildCount {
-				lastChild := parent.Children[len(parent.Children)-1]
-				totalH := lastChild.TotalHeight()
-
-				if totalH < ctx.cfg.ContainerHeight {
-					marginBoxY := lastChild.Y - lastChild.PaddingTop - lastChild.BorderTop - lastChild.MarginTop
-					marginBoxEnd := marginBoxY + totalH
-
-					effStart := ctx.effectivePageY(marginBoxY)
-					effEnd := ctx.effectivePageY(marginBoxEnd)
-
-					startPage := int(effStart / ctx.cfg.ContainerHeight)
-					endPage := int(effEnd / ctx.cfg.ContainerHeight)
-
-					if startPage != endPage {
-						posOnPage := effStart - float64(startPage)*ctx.cfg.ContainerHeight
-						remaining := ctx.cfg.ContainerHeight - posOnPage
-						shift := remaining
-
-						parent.Children = parent.Children[:prevChildCount]
-						cursorY = ctx.layoutBlock(parent, child, contentX, prevCursorY+shift, containerWidth)
-					}
-				}
-			}
+			cursorY = ctx.avoidPageBreakForChild(parent, child, contentX, prevCursorY, containerWidth, prevChildCount, cursorY)
 		} else {
 			inlineRun = append(inlineRun, child)
 		}
@@ -857,7 +815,84 @@ func getBoxType(s *style.ComputedStyle) BoxType {
 	}
 }
 
-// effectivePageY calculates the effective Y position accounting for explicit page breaks.
+// shouldAvoidPageBreak returns true if this block should not be split across pages.
+// Only blocks with visible backgrounds or borders warrant avoidance —
+// plain text blocks (p, h1-h6, div without styles) can be split freely.
+func shouldAvoidPageBreak(box *Box) bool {
+	if box.Style == nil {
+		return false
+	}
+	s := box.Style
+	// Has a visible background
+	if s.BackgroundColor.A > 0 {
+		return true
+	}
+	// Has any visible border
+	if box.BorderTop > 0 && s.BorderTopStyle != "" && s.BorderTopStyle != "none" {
+		return true
+	}
+	if box.BorderBottom > 0 && s.BorderBottomStyle != "" && s.BorderBottomStyle != "none" {
+		return true
+	}
+	if box.BorderLeft > 0 && s.BorderLeftStyle != "" && s.BorderLeftStyle != "none" {
+		return true
+	}
+	if box.BorderRight > 0 && s.BorderRightStyle != "" && s.BorderRightStyle != "none" {
+		return true
+	}
+	return false
+}
+
+// avoidPageBreakForChild checks if the last added child crosses a page boundary
+// and should be re-laid out on the next page. Only applies to visually styled blocks.
+// Returns the new cursorY after re-layout (or the original cursorY if no shift needed).
+func (ctx *layoutContext) avoidPageBreakForChild(
+	parent *Box,
+	child *style.StyledNode,
+	contentX, prevCursorY float64,
+	containerWidth float64,
+	prevChildCount int,
+	cursorY float64,
+) float64 {
+	if ctx.cfg.ContainerHeight <= 0 || len(parent.Children) <= prevChildCount {
+		return cursorY
+	}
+
+	lastChild := parent.Children[len(parent.Children)-1]
+
+	// Only avoid page breaks for visually styled blocks (background or border)
+	if !shouldAvoidPageBreak(lastChild) {
+		return cursorY
+	}
+
+	totalH := lastChild.TotalHeight()
+
+	// Only avoid if the block fits on a single page
+	if totalH >= ctx.cfg.ContainerHeight {
+		return cursorY
+	}
+
+	marginBoxY := lastChild.Y - lastChild.PaddingTop - lastChild.BorderTop - lastChild.MarginTop
+	marginBoxEnd := marginBoxY + totalH
+
+	effStart := ctx.effectivePageY(marginBoxY)
+	effEnd := ctx.effectivePageY(marginBoxEnd)
+
+	startPage := int(effStart / ctx.cfg.ContainerHeight)
+	endPage := int(effEnd / ctx.cfg.ContainerHeight)
+
+	if startPage == endPage {
+		return cursorY
+	}
+
+	// Block crosses page boundary — shift to next page
+	posOnPage := effStart - float64(startPage)*ctx.cfg.ContainerHeight
+	remaining := ctx.cfg.ContainerHeight - posOnPage
+
+	parent.Children = parent.Children[:prevChildCount]
+	return ctx.layoutBlock(parent, child, contentX, prevCursorY+remaining, containerWidth)
+}
+
 // This mirrors the renderer's toPageY logic so layout can predict pagination correctly.
 func (ctx *layoutContext) effectivePageY(y float64) float64 {
 	pageHeight := ctx.cfg.ContainerHeight

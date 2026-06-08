@@ -8,7 +8,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/jung-kurt/gofpdf"
+	"codeberg.org/go-pdf/fpdf"
 )
 
 // Element represents a parsed SVG element.
@@ -74,8 +74,8 @@ func Parse(content string) (*SVG, error) {
 	return svg, nil
 }
 
-// Render draws the SVG onto a gofpdf page at the given position and size (in mm).
-func Render(pdf *gofpdf.Fpdf, svg *SVG, x, y, widthMM, heightMM float64) {
+// Render draws the SVG onto a fpdf page at the given position and size (in mm).
+func Render(pdf *fpdf.Fpdf, svg *SVG, x, y, widthMM, heightMM float64) {
 	if svg == nil || len(svg.Elements) == 0 {
 		return
 	}
@@ -89,7 +89,7 @@ func Render(pdf *gofpdf.Fpdf, svg *SVG, x, y, widthMM, heightMM float64) {
 	}
 }
 
-func renderElement(pdf *gofpdf.Fpdf, el *Element, offsetX, offsetY, scaleX, scaleY float64) {
+func renderElement(pdf *fpdf.Fpdf, el *Element, offsetX, offsetY, scaleX, scaleY float64) {
 	switch el.Tag {
 	case "rect":
 		renderRect(pdf, el, offsetX, offsetY, scaleX, scaleY)
@@ -113,7 +113,7 @@ func renderElement(pdf *gofpdf.Fpdf, el *Element, offsetX, offsetY, scaleX, scal
 	}
 }
 
-func renderRect(pdf *gofpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
+func renderRect(pdf *fpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
 	x := getAttrNum(el, "x") * sx
 	y := getAttrNum(el, "y") * sy
 	w := getAttrNum(el, "width") * sx
@@ -126,7 +126,7 @@ func renderRect(pdf *gofpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
 	pdf.Rect(ox+x, oy+y, w, h, mode)
 }
 
-func renderCircle(pdf *gofpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
+func renderCircle(pdf *fpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
 	cx := getAttrNum(el, "cx") * sx
 	cy := getAttrNum(el, "cy") * sy
 	r := getAttrNum(el, "r") * math.Min(sx, sy)
@@ -138,7 +138,7 @@ func renderCircle(pdf *gofpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
 	pdf.Circle(ox+cx, oy+cy, r, mode)
 }
 
-func renderEllipse(pdf *gofpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
+func renderEllipse(pdf *fpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
 	cx := getAttrNum(el, "cx") * sx
 	cy := getAttrNum(el, "cy") * sy
 	rx := getAttrNum(el, "rx") * sx
@@ -151,7 +151,7 @@ func renderEllipse(pdf *gofpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
 	pdf.Ellipse(ox+cx, oy+cy, rx, ry, 0, mode)
 }
 
-func renderLine(pdf *gofpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
+func renderLine(pdf *fpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
 	x1 := getAttrNum(el, "x1") * sx
 	y1 := getAttrNum(el, "y1") * sy
 	x2 := getAttrNum(el, "x2") * sx
@@ -166,7 +166,7 @@ func renderLine(pdf *gofpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
 	pdf.Line(ox+x1, oy+y1, ox+x2, oy+y2)
 }
 
-func renderPoly(pdf *gofpdf.Fpdf, el *Element, ox, oy, sx, sy float64, closed bool) {
+func renderPoly(pdf *fpdf.Fpdf, el *Element, ox, oy, sx, sy float64, closed bool) {
 	pointsStr := el.Attributes["points"]
 	if pointsStr == "" {
 		return
@@ -181,15 +181,15 @@ func renderPoly(pdf *gofpdf.Fpdf, el *Element, ox, oy, sx, sy float64, closed bo
 	mode := getDrawMode(fill, stroke)
 	applyStyle(pdf, fill, stroke, strokeWidth*sx)
 
-	pts := make([]gofpdf.PointType, len(points))
+	pts := make([]fpdf.PointType, len(points))
 	for i, p := range points {
-		pts[i] = gofpdf.PointType{X: ox + p[0]*sx, Y: oy + p[1]*sy}
+		pts[i] = fpdf.PointType{X: ox + p[0]*sx, Y: oy + p[1]*sy}
 	}
 
 	pdf.Polygon(pts, mode)
 }
 
-func renderPath(pdf *gofpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
+func renderPath(pdf *fpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
 	d := el.Attributes["d"]
 	if d == "" {
 		return
@@ -206,9 +206,9 @@ func renderPath(pdf *gofpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
 	}
 
 	// Convert to polygon points for simple rendering
-	var pts []gofpdf.PointType
+	var pts []fpdf.PointType
 	for _, seg := range segments {
-		pts = append(pts, gofpdf.PointType{X: ox + seg[0]*sx, Y: oy + seg[1]*sy})
+		pts = append(pts, fpdf.PointType{X: ox + seg[0]*sx, Y: oy + seg[1]*sy})
 	}
 
 	if len(pts) >= 2 {
@@ -223,7 +223,7 @@ func renderPath(pdf *gofpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
 	}
 }
 
-func renderText(pdf *gofpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
+func renderText(pdf *fpdf.Fpdf, el *Element, ox, oy, sx, sy float64) {
 	x := getAttrNum(el, "x") * sx
 	y := getAttrNum(el, "y") * sy
 	text := getTextContent(el)
@@ -311,7 +311,7 @@ func getDrawMode(fill, stroke string) string {
 	return "F"
 }
 
-func applyStyle(pdf *gofpdf.Fpdf, fill, stroke string, strokeWidth float64) {
+func applyStyle(pdf *fpdf.Fpdf, fill, stroke string, strokeWidth float64) {
 	if fill != "" && fill != "none" {
 		r, g, b := parseColorRGB(fill)
 		pdf.SetFillColor(r, g, b)
@@ -325,7 +325,7 @@ func applyStyle(pdf *gofpdf.Fpdf, fill, stroke string, strokeWidth float64) {
 	}
 }
 
-func applyStroke(pdf *gofpdf.Fpdf, stroke string, strokeWidth float64) {
+func applyStroke(pdf *fpdf.Fpdf, stroke string, strokeWidth float64) {
 	if stroke != "" && stroke != "none" {
 		r, g, b := parseColorRGB(stroke)
 		pdf.SetDrawColor(r, g, b)

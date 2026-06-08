@@ -453,7 +453,7 @@ Set `BaseURL` (for HTTP) or `BasePath` (for local files) in options so relative 
 ## Dependencies
 
 - [`golang.org/x/net/html`](https://pkg.go.dev/golang.org/x/net/html) — HTML parser
-- [`github.com/jung-kurt/gofpdf`](https://github.com/jung-kurt/gofpdf) — PDF generation (pure Go)
+- [`codeberg.org/go-pdf/fpdf`](https://codeberg.org/go-pdf/fpdf) — PDF generation (pure Go)
 
 No external binaries, CGo, or runtime internet access required (unless loading images/CSS from URLs).
 
