@@ -1,6 +1,8 @@
 package style
 
 import (
+	"math"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -23,104 +25,196 @@ type StyledNode struct {
 }
 
 // ComputeStyles walks the document tree and computes styles for all elements.
+//
+// The returned tree is rooted at <body>. The <html> element's style is
+// computed too and inherited by <body>; its font size is the reference for
+// rem units.
 func ComputeStyles(doc *parser.Document, sheets []parser.Stylesheet, cfg Config) *StyledNode {
+	c := &cascade{sheets: sheets, cfg: cfg, rootFontPt: initialFontSize(cfg)}
 	body := parser.FindBody(doc)
-	return computeNodeStyle(body, sheets, nil, cfg)
+
+	var parentStyle *ComputedStyle
+	if root := doc.Root; root != nil && root != body && root.Tag == "html" {
+		rootStyle := c.resolveStyle(root, nil)
+		c.rootFontPt = rootStyle.FontSize.Number
+		parentStyle = &rootStyle
+	}
+	return c.computeNodeStyle(body, parentStyle)
 }
 
-func computeNodeStyle(el *parser.Element, sheets []parser.Stylesheet, parentStyle *ComputedStyle, cfg Config) *StyledNode {
-	// Compute this element's style
-	computed := resolveStyle(el, sheets, parentStyle, cfg)
+// cascade holds the per-document state for style computation.
+type cascade struct {
+	sheets     []parser.Stylesheet
+	cfg        Config
+	rootFontPt float64 // computed font size of <html>, for rem
+}
+
+func initialFontSize(cfg Config) float64 {
+	if cfg.DefaultFontSize > 0 {
+		return cfg.DefaultFontSize
+	}
+	return 12
+}
+
+func (c *cascade) computeNodeStyle(el *parser.Element, parentStyle *ComputedStyle) *StyledNode {
+	computed := c.resolveStyle(el, parentStyle)
 
 	node := &StyledNode{
 		Element: el,
 		Style:   computed,
 	}
 
-	// Process children
 	for _, child := range el.Children {
 		switch child.Type {
 		case parser.ElementNode:
-			childNode := computeNodeStyle(child.Element, sheets, &computed, cfg)
+			childNode := c.computeNodeStyle(child.Element, &computed)
 			if childNode.Style.Display != "none" {
 				node.Children = append(node.Children, childNode)
 			}
 		case parser.TextNode:
-			textNode := &StyledNode{
+			node.Children = append(node.Children, &StyledNode{
 				Text:   child.Text,
 				IsText: true,
 				Style:  computed, // text inherits parent style
-			}
-			node.Children = append(node.Children, textNode)
+			})
 		}
 	}
 
 	return node
 }
 
-// resolveStyle computes the final style for an element by:
-// 1. Starting with inherited properties from parent
-// 2. Applying element-specific user-agent defaults (e.g., strong → bold)
-// 3. Applying matched stylesheet rules (sorted by specificity)
-// 4. Applying inline styles
-func resolveStyle(el *parser.Element, sheets []parser.Stylesheet, parentStyle *ComputedStyle, cfg Config) ComputedStyle {
-	// Start with base defaults
+// resolveStyle computes the final style for an element. Declarations are
+// applied in CSS cascade order (CSS 2.1 §6.4.1), lowest priority first:
+//
+//  1. defaults, inherited properties and user-agent rules for the element
+//  2. HTML presentational attributes (bgcolor, width, ...)
+//  3. normal author declarations, by specificity then source order
+//  4. normal declarations in the style attribute
+//  5. !important author declarations, by specificity then source order
+//  6. !important declarations in the style attribute
+//
+// Font sizes are then resolved to absolute points (em and % against the
+// parent, rem against <html>), and other rem lengths are converted to points.
+func (c *cascade) resolveStyle(el *parser.Element, parentStyle *ComputedStyle) ComputedStyle {
 	s := DefaultStyle()
-
-	// Apply config defaults
-	if cfg.DefaultFontFamily != "" {
-		s.FontFamily = cfg.DefaultFontFamily
+	if c.cfg.DefaultFontFamily != "" {
+		s.FontFamily = c.cfg.DefaultFontFamily
 	}
-	if cfg.DefaultFontSize > 0 {
-		s.FontSize = Value{Number: cfg.DefaultFontSize, Unit: "pt"}
-	}
+	parentFontPt := initialFontSize(c.cfg)
+	s.FontSize = Value{Number: parentFontPt, Unit: "pt"}
 
-	// Inherit from parent first (these can be overridden by UA defaults and CSS)
 	if parentStyle != nil {
 		inheritProperties(&s, parentStyle)
+		parentFontPt = parentStyle.FontSize.Number
 	}
 
-	// Apply element-specific user-agent (UA) defaults — these override inheritance
 	applyUADefaults(&s, el)
 
-	// Collect all matching declarations with specificity
-	var matched []matchedDecl
-	orderCounter := 0
+	if pres := el.PresentationalStyle(); pres != "" {
+		for _, decl := range parser.ParseInlineStyle(pres) {
+			applyDeclaration(&s, decl)
+		}
+	}
 
-	for _, sheet := range sheets {
+	var normal, important []matchedDecl
+	order := 0
+	for _, sheet := range c.sheets {
 		for _, rule := range sheet.Rules {
 			for _, sel := range rule.Selectors {
-				if MatchSelector(el, sel) {
-					for _, decl := range rule.Declarations {
-						matched = append(matched, matchedDecl{
-							decl:        decl,
-							specificity: sel.Specificity,
-							order:       orderCounter,
-						})
-						orderCounter++
+				if !MatchSelector(el, sel) {
+					continue
+				}
+				for _, decl := range rule.Declarations {
+					m := matchedDecl{decl: decl, specificity: sel.Specificity, order: order}
+					order++
+					if decl.Important {
+						important = append(important, m)
+					} else {
+						normal = append(normal, m)
 					}
 				}
 			}
 		}
 	}
+	sortDeclarations(normal)
+	sortDeclarations(important)
 
-	// Sort by specificity and order (stable sort)
-	sortDeclarations(matched)
-
-	// Apply matched declarations
-	for _, m := range matched {
-		applyDeclaration(&s, m.decl)
-	}
-
-	// Apply inline styles (highest specificity)
-	if inlineStyle := el.GetInlineStyle(); inlineStyle != "" {
-		decls := parser.ParseInlineStyle(inlineStyle)
-		for _, decl := range decls {
-			applyDeclaration(&s, decl)
+	var inlineNormal, inlineImportant []parser.Declaration
+	if attr := el.StyleAttribute(); attr != "" {
+		for _, decl := range parser.ParseInlineStyle(attr) {
+			if decl.Important {
+				inlineImportant = append(inlineImportant, decl)
+			} else {
+				inlineNormal = append(inlineNormal, decl)
+			}
 		}
 	}
 
+	for _, m := range normal {
+		applyDeclaration(&s, m.decl)
+	}
+	for _, decl := range inlineNormal {
+		applyDeclaration(&s, decl)
+	}
+	for _, m := range important {
+		applyDeclaration(&s, m.decl)
+	}
+	for _, decl := range inlineImportant {
+		applyDeclaration(&s, decl)
+	}
+
+	rootPt := c.rootFontPt
+	if el.Tag == "html" {
+		rootPt = initialFontSize(c.cfg) // rem on the root refers to the initial value
+	}
+	s.FontSize = Value{Number: computeFontSize(s.FontSize, parentFontPt, rootPt), Unit: "pt"}
+	resolveRem(&s, rootPt)
 	return s
+}
+
+// computeFontSize resolves a font-size value to points. Relative units use
+// the parent's font size; invalid or non-positive values keep the parent's.
+func computeFontSize(v Value, parentPt, rootPt float64) float64 {
+	var pt float64
+	switch v.Unit {
+	case "em":
+		pt = v.Number * parentPt
+	case "%":
+		pt = v.Number / 100 * parentPt
+	case "rem":
+		pt = v.Number * rootPt
+	case "ex":
+		pt = v.Number * parentPt / 2
+	case "larger":
+		pt = parentPt * 1.2
+	case "smaller":
+		pt = parentPt / 1.2
+	case "pt", "px", "cm", "mm", "in":
+		pt = v.ToPoints(parentPt, parentPt)
+	default:
+		// inherit, initial, unknown keywords or units
+		return parentPt
+	}
+	if pt <= 0 || math.IsNaN(pt) || math.IsInf(pt, 0) {
+		return parentPt
+	}
+	return pt
+}
+
+// resolveRem converts rem lengths to points.
+func resolveRem(s *ComputedStyle, rootPt float64) {
+	for _, v := range []*Value{
+		&s.Width, &s.Height,
+		&s.MarginTop, &s.MarginRight, &s.MarginBottom, &s.MarginLeft,
+		&s.PaddingTop, &s.PaddingRight, &s.PaddingBottom, &s.PaddingLeft,
+		&s.BorderTopWidth, &s.BorderRightWidth, &s.BorderBottomWidth, &s.BorderLeftWidth,
+		&s.Top, &s.Right, &s.Bottom, &s.Left,
+		&s.LineHeight, &s.BorderSpacing,
+	} {
+		if v.Unit == "rem" {
+			*v = Value{Number: v.Number * rootPt, Unit: "pt"}
+		}
+	}
 }
 
 // matchedDecl holds a declaration with its matching context for sorting.
@@ -130,39 +224,15 @@ type matchedDecl struct {
 	order       int
 }
 
-// sortDeclarations sorts by specificity (ascending) then by order.
-// !important declarations always win.
+// sortDeclarations sorts by specificity (ascending), then source order, so
+// that applying them in sequence lets the winning declaration come last.
 func sortDeclarations(decls []matchedDecl) {
-	// Simple insertion sort (stable)
-	for i := 1; i < len(decls); i++ {
-		j := i
-		for j > 0 && shouldSwap(decls[j-1], decls[j]) {
-			decls[j-1], decls[j] = decls[j], decls[j-1]
-			j--
+	sort.Slice(decls, func(i, j int) bool {
+		if cmp := CompareSpecificity(decls[i].specificity, decls[j].specificity); cmp != 0 {
+			return cmp < 0
 		}
-	}
-}
-
-func shouldSwap(a, b matchedDecl) bool {
-	// !important always wins
-	if a.decl.Important && !b.decl.Important {
-		return true // a should come after b
-	}
-	if !a.decl.Important && b.decl.Important {
-		return false
-	}
-
-	// Compare specificity
-	cmp := CompareSpecificity(a.specificity, b.specificity)
-	if cmp > 0 {
-		return true // higher specificity should come later
-	}
-	if cmp < 0 {
-		return false
-	}
-
-	// Same specificity — later declaration wins
-	return a.order > b.order
+		return decls[i].order < decls[j].order
+	})
 }
 
 // inheritProperties copies inheritable CSS properties from parent to child.
@@ -315,20 +385,6 @@ func applyUADefaults(s *ComputedStyle, el *parser.Element) {
 	}
 }
 
-// defaultStyleForElement is kept for backward compatibility but now delegates
-// to applyUADefaults.
-func defaultStyleForElement(el *parser.Element, cfg Config) ComputedStyle {
-	s := DefaultStyle()
-	if cfg.DefaultFontFamily != "" {
-		s.FontFamily = cfg.DefaultFontFamily
-	}
-	if cfg.DefaultFontSize > 0 {
-		s.FontSize = Value{Number: cfg.DefaultFontSize, Unit: "pt"}
-	}
-	applyUADefaults(&s, el)
-	return s
-}
-
 // applyDeclaration applies a single CSS declaration to a computed style.
 func applyDeclaration(s *ComputedStyle, decl parser.Declaration) {
 	prop := strings.ToLower(decl.Property)
@@ -411,24 +467,20 @@ func applyDeclaration(s *ComputedStyle, decl parser.Declaration) {
 
 	// Border color
 	case "border-color":
-		r, g, b, a := parser.ParseColor(val)
-		c := Color{R: r, G: g, B: b, A: a}
-		s.BorderTopColor = c
-		s.BorderRightColor = c
-		s.BorderBottomColor = c
-		s.BorderLeftColor = c
+		if c, ok := parseColorValue(val); ok {
+			s.BorderTopColor = c
+			s.BorderRightColor = c
+			s.BorderBottomColor = c
+			s.BorderLeftColor = c
+		}
 	case "border-top-color":
-		r, g, b, a := parser.ParseColor(val)
-		s.BorderTopColor = Color{R: r, G: g, B: b, A: a}
+		setColor(&s.BorderTopColor, val)
 	case "border-right-color":
-		r, g, b, a := parser.ParseColor(val)
-		s.BorderRightColor = Color{R: r, G: g, B: b, A: a}
+		setColor(&s.BorderRightColor, val)
 	case "border-bottom-color":
-		r, g, b, a := parser.ParseColor(val)
-		s.BorderBottomColor = Color{R: r, G: g, B: b, A: a}
+		setColor(&s.BorderBottomColor, val)
 	case "border-left-color":
-		r, g, b, a := parser.ParseColor(val)
-		s.BorderLeftColor = Color{R: r, G: g, B: b, A: a}
+		setColor(&s.BorderLeftColor, val)
 
 	// Border shorthand
 	case "border":
@@ -462,11 +514,11 @@ func applyDeclaration(s *ComputedStyle, decl parser.Declaration) {
 
 	// Colors
 	case "color":
-		r, g, b, a := parser.ParseColor(val)
-		s.Color = Color{R: r, G: g, B: b, A: a}
-	case "background-color", "background":
-		r, g, b, a := parser.ParseColor(val)
-		s.BackgroundColor = Color{R: r, G: g, B: b, A: a}
+		setColor(&s.Color, val)
+	case "background-color":
+		setColor(&s.BackgroundColor, val)
+	case "background":
+		s.BackgroundColor = parseBackgroundColor(val)
 
 	// Positioning
 	case "position":
@@ -563,15 +615,16 @@ func parseBorderShorthand(s *ComputedStyle, val string) {
 }
 
 func parseBorderSide(val string, width *Value, bstyle *string, color *Color) {
-	parts := strings.Fields(val)
+	parts := parser.SplitTopLevel(val)
 	for _, part := range parts {
 		if isBorderStyle(part) {
 			*bstyle = part
 		} else if isBorderWidth(part) {
 			*width = ParseValue(part)
-		} else if strings.HasPrefix(part, "#") || strings.HasPrefix(part, "rgb") || isNamedColor(part) {
-			r, g, b, a := parser.ParseColor(part)
-			*color = Color{R: r, G: g, B: b, A: a}
+		} else if c, ok := parseColorValue(part); ok {
+			*color = c
+		} else if strings.EqualFold(part, "currentcolor") {
+			// Not tracked separately; keep the existing border color.
 		} else {
 			// Try as width (numbers with units)
 			*width = ParseValue(part)
@@ -591,19 +644,6 @@ func isBorderWidth(s string) bool {
 	return false
 }
 
-// isNamedColor returns true if the value is a recognized CSS color name.
-func isNamedColor(s string) bool {
-	s = strings.ToLower(s)
-	switch s {
-	case "black", "white", "red", "green", "blue", "yellow", "cyan", "magenta",
-		"gray", "grey", "orange", "purple", "pink", "brown", "navy", "teal",
-		"silver", "maroon", "olive", "lime", "aqua", "fuchsia",
-		"transparent", "currentcolor":
-		return true
-	}
-	return false
-}
-
 func isBorderStyle(s string) bool {
 	switch s {
 	case "none", "hidden", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset":
@@ -612,15 +652,45 @@ func isBorderStyle(s string) bool {
 	return false
 }
 
+// cleanFontFamily strips quotes and normalizes the comma-separated family
+// list. The full fallback list is kept (e.g. "Roboto, sans-serif") so the
+// font manager can pick the first family that is actually available.
 func cleanFontFamily(val string) string {
-	// Remove quotes and take first family
 	val = strings.ReplaceAll(val, "'", "")
 	val = strings.ReplaceAll(val, "\"", "")
-	parts := strings.Split(val, ",")
-	if len(parts) > 0 {
-		return strings.TrimSpace(parts[0])
+	var families []string
+	for _, part := range strings.Split(val, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			families = append(families, part)
+		}
 	}
-	return val
+	return strings.Join(families, ", ")
+}
+
+// parseColorValue parses a CSS color into a Color.
+func parseColorValue(val string) (Color, bool) {
+	r, g, b, a, ok := parser.ParseColorOK(val)
+	return Color{R: r, G: g, B: b, A: a}, ok
+}
+
+// setColor assigns a parsed color to dst. Invalid values are ignored,
+// matching CSS behavior where an invalid declaration is dropped.
+func setColor(dst *Color, val string) {
+	if c, ok := parseColorValue(val); ok {
+		*dst = c
+	}
+}
+
+// parseBackgroundColor extracts the color component of a "background"
+// shorthand. Per CSS, components that are omitted are reset to their
+// initial value, so a shorthand without a color yields transparent.
+func parseBackgroundColor(val string) Color {
+	for _, part := range parser.SplitTopLevel(val) {
+		if c, ok := parseColorValue(part); ok {
+			return c
+		}
+	}
+	return Color{R: 255, G: 255, B: 255, A: 0}
 }
 
 func parseFontSize(val string) Value {

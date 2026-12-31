@@ -211,3 +211,165 @@ func TestComputeStyles_InlineStyleOverride(t *testing.T) {
 		t.Errorf("expected green color from inline style, got %+v", pNode.Style.Color)
 	}
 }
+
+func findFirst(n *StyledNode, tag string) *StyledNode {
+	if n.Element != nil && n.Element.Tag == tag {
+		return n
+	}
+	for _, c := range n.Children {
+		if f := findFirst(c, tag); f != nil {
+			return f
+		}
+	}
+	return nil
+}
+
+func styleOf(t *testing.T, html, tag string) ComputedStyle {
+	t.Helper()
+	doc, err := parser.ParseHTML(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := ComputeStyles(doc, parser.ExtractStyles(doc), Config{DefaultFontFamily: "Helvetica", DefaultFontSize: 12})
+	n := findFirst(tree, tag)
+	if n == nil {
+		t.Fatalf("no <%s> in tree", tag)
+	}
+	return n.Style
+}
+
+func TestBackgroundShorthandAndKeywords(t *testing.T) {
+	tests := []struct {
+		css  string
+		want Color
+	}{
+		{"background: transparent", Color{0, 0, 0, 0}},
+		{"background: none", Color{255, 255, 255, 0}},
+		{"background: url(x.png) no-repeat", Color{255, 255, 255, 0}},
+		{"background: #fff url(x.png)", Color{255, 255, 255, 255}},
+		{"background: url(x.png) rgb(0, 128, 0)", Color{0, 128, 0, 255}},
+		{"background-color: transparent", Color{0, 0, 0, 0}},
+		{"background-color: hsl(0, 100%, 50%)", Color{255, 0, 0, 255}},
+		// Invalid value is ignored, keeping the initial transparent background.
+		{"background-color: bogus", Color{255, 255, 255, 0}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.css, func(t *testing.T) {
+			s := styleOf(t, `<div style="`+tt.css+`">x</div>`, "div")
+			if s.BackgroundColor != tt.want {
+				t.Errorf("BackgroundColor = %+v, want %+v", s.BackgroundColor, tt.want)
+			}
+		})
+	}
+}
+
+func TestInvalidColorIsIgnored(t *testing.T) {
+	s := styleOf(t, `<div style="color: red"><p style="color: notacolor">x</p></div>`, "p")
+	if s.Color != (Color{255, 0, 0, 255}) {
+		t.Errorf("invalid color should keep inherited red, got %+v", s.Color)
+	}
+}
+
+func TestBorderShorthandColors(t *testing.T) {
+	s := styleOf(t, `<div style="border: 2px dashed rgb(0, 0, 255)">x</div>`, "div")
+	if s.BorderLeftColor != (Color{0, 0, 255, 255}) || s.BorderTopStyle != "dashed" || s.BorderTopWidth.Number != 2 {
+		t.Errorf("unexpected border: color=%+v style=%q width=%+v", s.BorderLeftColor, s.BorderTopStyle, s.BorderTopWidth)
+	}
+	s = styleOf(t, `<div style="border-top: 1px solid rebeccapurple">x</div>`, "div")
+	if s.BorderTopColor != (Color{102, 51, 153, 255}) || s.BorderTopWidth.Number != 1 {
+		t.Errorf("unexpected border-top: color=%+v width=%+v", s.BorderTopColor, s.BorderTopWidth)
+	}
+}
+
+func TestFontFamilyKeepsFallbackList(t *testing.T) {
+	s := styleOf(t, `<p style="font-family: 'Open Sans', Arial ,sans-serif">x</p>`, "p")
+	if s.FontFamily != "Open Sans, Arial, sans-serif" {
+		t.Errorf("FontFamily = %q", s.FontFamily)
+	}
+}
+
+func TestCascadeImportantOrder(t *testing.T) {
+	tests := []struct {
+		name string
+		html string
+		want Color
+	}{
+		{"inline beats normal sheet",
+			`<style>p { color: red }</style><p style="color: blue">x</p>`, Color{0, 0, 255, 255}},
+		{"important sheet beats inline",
+			`<style>p { color: red !important }</style><p style="color: blue">x</p>`, Color{255, 0, 0, 255}},
+		{"important inline beats important sheet",
+			`<style>#a { color: red !important }</style><p id="a" style="color: blue !important">x</p>`, Color{0, 0, 255, 255}},
+		{"important low specificity beats normal high specificity",
+			`<style>p { color: red !important } #a.b { color: blue }</style><p id="a" class="b">x</p>`, Color{255, 0, 0, 255}},
+		{"among important, specificity wins",
+			`<style>#a { color: blue !important } p { color: red !important }</style><p id="a">x</p>`, Color{0, 0, 255, 255}},
+		{"same specificity, later wins",
+			`<style>p { color: red } p { color: blue }</style><p>x</p>`, Color{0, 0, 255, 255}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := styleOf(t, tt.html, "p").Color; got != tt.want {
+				t.Errorf("Color = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestPresentationalAttributesRankBelowCSS(t *testing.T) {
+	s := styleOf(t, `<style>td { background-color: blue }</style><table><tr><td bgcolor="red">x</td></tr></table>`, "td")
+	if s.BackgroundColor != (Color{0, 0, 255, 255}) {
+		t.Errorf("stylesheet should beat bgcolor, got %+v", s.BackgroundColor)
+	}
+	s = styleOf(t, `<table><tr><td bgcolor="red">x</td></tr></table>`, "td")
+	if s.BackgroundColor != (Color{255, 0, 0, 255}) {
+		t.Errorf("bgcolor alone should apply, got %+v", s.BackgroundColor)
+	}
+}
+
+func TestFontSizeResolution(t *testing.T) {
+	tests := []struct {
+		name string
+		html string
+		tag  string
+		want float64
+	}{
+		{"em relative to parent", `<div style="font-size: 20pt"><span style="font-size: 1.5em">x</span></div>`, "span", 30},
+		{"nested em compounds", `<div style="font-size: 2em"><div style="font-size: 2em"><span>x</span></div></div>`, "span", 48},
+		{"UA h1 relative to parent", `<div style="font-size: 10pt"><h1>x</h1></div>`, "h1", 20},
+		{"percent", `<div style="font-size: 20pt"><span style="font-size: 50%">x</span></div>`, "span", 10},
+		{"rem uses html font size", `<style>html { font-size: 10pt }</style><div style="font-size: 30pt"><span style="font-size: 2rem">x</span></div>`, "span", 20},
+		{"rem default root", `<span style="font-size: 2rem">x</span>`, "span", 24},
+		{"larger", `<div style="font-size: 10pt"><span style="font-size: larger">x</span></div>`, "span", 12},
+		{"invalid keeps parent", `<div style="font-size: 15pt"><span style="font-size: -4px">x</span></div>`, "span", 15},
+		{"html font size inherited by body", `<style>html { font-size: 9pt }</style><p>x</p>`, "p", 9},
+		{"px", `<p style="font-size: 16px">x</p>`, "p", 12},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := styleOf(t, tt.html, tt.tag)
+			if s.FontSize.Unit != "pt" || s.FontSize.Number != tt.want {
+				t.Errorf("FontSize = %+v, want %vpt", s.FontSize, tt.want)
+			}
+		})
+	}
+}
+
+func TestRemLengths(t *testing.T) {
+	s := styleOf(t, `<style>html { font-size: 10pt }</style><div style="font-size: 40pt; margin-left: 2rem; padding-top: 1em">x</div>`, "div")
+	if s.MarginLeft != (Value{Number: 20, Unit: "pt"}) {
+		t.Errorf("MarginLeft = %+v, want 20pt", s.MarginLeft)
+	}
+	// em lengths stay relative and are resolved against the element's own
+	// font size during layout.
+	if s.PaddingTop != (Value{Number: 1, Unit: "em"}) {
+		t.Errorf("PaddingTop = %+v, want 1em", s.PaddingTop)
+	}
+}
+
+func TestHTMLElementStylesInherit(t *testing.T) {
+	s := styleOf(t, `<style>html { color: green; font-family: Times }</style><p>x</p>`, "p")
+	if s.Color != (Color{0, 128, 0, 255}) || s.FontFamily != "Times" {
+		t.Errorf("Color = %+v, FontFamily = %q", s.Color, s.FontFamily)
+	}
+}

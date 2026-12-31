@@ -1,7 +1,6 @@
 package parser
 
 import (
-	"strconv"
 	"strings"
 	"unicode"
 )
@@ -532,107 +531,4 @@ func (p *cssParser) skipWhitespaceAndComments() {
 			break
 		}
 	}
-}
-
-// ParseColor parses a CSS color value and returns RGBA values (0-255).
-func ParseColor(value string) (r, g, b, a int) {
-	value = strings.TrimSpace(strings.ToLower(value))
-	a = 255
-
-	// Named colors
-	if c, ok := namedColors[value]; ok {
-		return c[0], c[1], c[2], 255
-	}
-
-	// Hex colors
-	if strings.HasPrefix(value, "#") {
-		hex := value[1:]
-		switch len(hex) {
-		case 3:
-			r = hexVal(hex[0]) * 17
-			g = hexVal(hex[1]) * 17
-			b = hexVal(hex[2]) * 17
-		case 6:
-			r = hexVal(hex[0])*16 + hexVal(hex[1])
-			g = hexVal(hex[2])*16 + hexVal(hex[3])
-			b = hexVal(hex[4])*16 + hexVal(hex[5])
-		case 8:
-			r = hexVal(hex[0])*16 + hexVal(hex[1])
-			g = hexVal(hex[2])*16 + hexVal(hex[3])
-			b = hexVal(hex[4])*16 + hexVal(hex[5])
-			a = hexVal(hex[6])*16 + hexVal(hex[7])
-		}
-		return
-	}
-
-	// rgb() / rgba()
-	if strings.HasPrefix(value, "rgb") {
-		inner := extractParens(value)
-		parts := strings.Split(inner, ",")
-		if len(parts) >= 3 {
-			r = parseIntVal(strings.TrimSpace(parts[0]))
-			g = parseIntVal(strings.TrimSpace(parts[1]))
-			b = parseIntVal(strings.TrimSpace(parts[2]))
-			if len(parts) >= 4 {
-				af, _ := strconv.ParseFloat(strings.TrimSpace(parts[3]), 64)
-				a = int(af * 255)
-			}
-		}
-		return
-	}
-
-	// Default black
-	return 0, 0, 0, 255
-}
-
-func hexVal(c byte) int {
-	switch {
-	case c >= '0' && c <= '9':
-		return int(c - '0')
-	case c >= 'a' && c <= 'f':
-		return int(c-'a') + 10
-	case c >= 'A' && c <= 'F':
-		return int(c-'A') + 10
-	}
-	return 0
-}
-
-func extractParens(s string) string {
-	start := strings.Index(s, "(")
-	end := strings.LastIndex(s, ")")
-	if start >= 0 && end > start {
-		return s[start+1 : end]
-	}
-	return ""
-}
-
-func parseIntVal(s string) int {
-	v, _ := strconv.Atoi(s)
-	return v
-}
-
-// namedColors maps CSS color names to RGB values.
-var namedColors = map[string][3]int{
-	"black":   {0, 0, 0},
-	"white":   {255, 255, 255},
-	"red":     {255, 0, 0},
-	"green":   {0, 128, 0},
-	"blue":    {0, 0, 255},
-	"yellow":  {255, 255, 0},
-	"cyan":    {0, 255, 255},
-	"magenta": {255, 0, 255},
-	"gray":    {128, 128, 128},
-	"grey":    {128, 128, 128},
-	"orange":  {255, 165, 0},
-	"purple":  {128, 0, 128},
-	"pink":    {255, 192, 203},
-	"brown":   {165, 42, 42},
-	"navy":    {0, 0, 128},
-	"teal":    {0, 128, 128},
-	"silver":  {192, 192, 192},
-	"maroon":  {128, 0, 0},
-	"olive":   {128, 128, 0},
-	"lime":    {0, 255, 0},
-	"aqua":    {0, 255, 255},
-	"fuchsia": {255, 0, 255},
 }

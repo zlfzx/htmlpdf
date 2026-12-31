@@ -3,11 +3,17 @@ package render
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
+	"math"
+	"sort"
+	"strings"
 
 	"codeberg.org/go-pdf/fpdf"
 	"github.com/zlfzx/htmlpdf/font"
+	"github.com/zlfzx/htmlpdf/image"
 	"github.com/zlfzx/htmlpdf/layout"
 	"github.com/zlfzx/htmlpdf/style"
 	"github.com/zlfzx/htmlpdf/svg"
@@ -15,6 +21,17 @@ import (
 
 // pt2mm converts points to millimeters.
 const pt2mm = 0.352778
+
+// ErrTooManyPages is returned when a document needs more pages than
+// Config.MaxPages allows.
+var ErrTooManyPages = errors.New("htmlpdf: document exceeds page limit")
+
+// hardPageCap bounds page indexes even when MaxPages is unlimited, so
+// absurd coordinates cannot overflow int conversions.
+const hardPageCap = 1_000_000_000
+
+// ctxCheckInterval is how many boxes are rendered between context checks.
+const ctxCheckInterval = 256
 
 // Config holds PDF rendering configuration.
 type Config struct {
@@ -28,6 +45,10 @@ type Config struct {
 	ContentHeight float64
 	DPI           float64
 	FontManager   *font.Manager
+	// MaxPages limits the number of pages. <= 0 means unlimited.
+	MaxPages int
+	// Context, when set, aborts rendering once it is cancelled.
+	Context context.Context
 }
 
 // PDFRenderer renders a layout tree to PDF.
@@ -41,9 +62,20 @@ type PDFRenderer struct {
 	// Page break offset: accumulated Y-offset from explicit page breaks.
 	// When a page break occurs at Y, we calculate how much extra space is needed
 	// to push content to the next page boundary.
-	pageBreakOffsets []float64 // sorted list of layout-Y positions where page breaks occur
+	pageBreakOffsets []float64 // layout-Y positions where page breaks occur, in document order
+	// breakPrefixMax[i] is max(pageBreakOffsets[:i+1]) and breakCumOffset[i]
+	// the page offset accumulated after processing break i; they make
+	// effectiveY a binary search instead of a scan over all breaks.
+	breakPrefixMax []float64
+	breakCumOffset []float64
 	// Cached Unicode translator for built-in fonts (cp1252)
 	unicodeTranslator func(string) string
+	// err records the first fatal error (page limit, cancellation).
+	err        error
+	boxCounter int
+	// images maps loaded image data to its registered fpdf name, so an
+	// image used many times is decoded and registered once.
+	images map[*image.ImageData]string
 }
 
 // NewPDFRenderer creates a new PDF renderer with the given config.
@@ -74,21 +106,39 @@ func (r *PDFRenderer) Render(root *layout.Box, w io.Writer) error {
 	r.pdf.SetMargins(marginLeftMM, marginTopMM, marginRightMM)
 	r.pdf.SetAutoPageBreak(false, 0)
 
-	// Register custom fonts
+	// Register custom fonts. fpdf joins font paths onto its font directory
+	// (default "."), which turns absolute paths into cwd-relative ones; an
+	// empty directory keeps absolute paths intact and relative paths
+	// relative to the working directory.
+	r.pdf.SetFontLocation("")
 	if r.cfg.FontManager != nil {
 		for _, fontDef := range r.cfg.FontManager.AllCustomFonts() {
 			r.pdf.AddUTF8Font(fontDef.Family, fontDef.Style, fontDef.Path)
+			if err := r.pdf.Error(); err != nil {
+				return fmt.Errorf("htmlpdf: register font %q (%s): %w", fontDef.Family, fontDef.Path, err)
+			}
 		}
 	}
 
 	// Pre-scan the layout tree to collect page break positions
 	r.pageBreakOffsets = nil
 	r.collectPageBreaks(root)
+	r.prepareBreakOffsets()
 
 	// Calculate total number of pages needed and pre-create them all.
 	// This allows random-access page rendering (needed for split table cells).
+	if r.pageContentHeight <= 0 || math.IsNaN(r.pageContentHeight) || math.IsInf(r.pageContentHeight, 0) {
+		return fmt.Errorf("htmlpdf: invalid page content height %v", r.pageContentHeight)
+	}
 	totalEffectiveHeight := r.effectiveY(root.Height)
-	totalPages := r.pageIndex(totalEffectiveHeight) + 1
+	if math.IsNaN(totalEffectiveHeight) {
+		return fmt.Errorf("htmlpdf: invalid document height")
+	}
+	pagesNeeded := math.Floor((totalEffectiveHeight+0.5)/r.pageContentHeight) + 1
+	if err := r.checkPageCount(pagesNeeded); err != nil {
+		return err
+	}
+	totalPages := int(pagesNeeded)
 	if totalPages < 1 {
 		totalPages = 1
 	}
@@ -105,7 +155,42 @@ func (r *PDFRenderer) Render(root *layout.Box, w io.Writer) error {
 	// Render all boxes. Layout coordinates are relative to (0,0) of the content area.
 	// We offset by MarginLeft and MarginTop when rendering.
 	r.renderBox(root)
+	if r.err != nil {
+		return r.err
+	}
 	return r.pdf.Output(w)
+}
+
+// checkPageCount returns ErrTooManyPages if pages exceeds the limit.
+func (r *PDFRenderer) checkPageCount(pages float64) error {
+	limit := float64(hardPageCap)
+	if r.cfg.MaxPages > 0 {
+		limit = float64(r.cfg.MaxPages)
+	}
+	if pages > limit || math.IsInf(pages, 0) {
+		return fmt.Errorf("%w: document needs %.0f pages, limit is %.0f", ErrTooManyPages, pages, limit)
+	}
+	return nil
+}
+
+// setPage activates the given 1-based page, creating pages as needed.
+// It returns false (and records r.err) if that would exceed the page limit.
+func (r *PDFRenderer) setPage(targetPage int) bool {
+	if r.err != nil {
+		return false
+	}
+	if targetPage > r.pageNum {
+		if err := r.checkPageCount(float64(targetPage)); err != nil {
+			r.err = err
+			return false
+		}
+		for r.pageNum < targetPage {
+			r.pdf.AddPage()
+			r.pageNum++
+		}
+	}
+	r.pdf.SetPage(targetPage)
+	return true
 }
 
 // collectPageBreaks walks the layout tree and records Y positions of explicit page breaks.
@@ -134,11 +219,14 @@ func (r *PDFRenderer) collectPageBreaks(box *layout.Box) {
 // like 1483.79 with pageHeight=741.89 could give localY slightly > pageHeight.
 func (r *PDFRenderer) pageIndex(effectiveY float64) int {
 	const epsilon = 0.5
-	idx := int((effectiveY + epsilon) / r.pageContentHeight)
-	if idx < 0 {
+	f := (effectiveY + epsilon) / r.pageContentHeight
+	if !(f >= 0) { // negative or NaN
 		return 0
 	}
-	return idx
+	if f > hardPageCap {
+		return hardPageCap
+	}
+	return int(f)
 }
 
 // toPageX converts a layout X coordinate to mm on the page.
@@ -158,22 +246,22 @@ func (r *PDFRenderer) toPageY(y float64) float64 {
 	}
 
 	// Switch to the correct page (1-indexed in fpdf)
-	targetPage := pageIdx + 1
-	if targetPage > r.pageNum {
-		for r.pageNum < targetPage {
-			r.pdf.AddPage()
-			r.pageNum++
-		}
-	}
-	r.pdf.SetPage(targetPage)
+	r.setPage(pageIdx + 1)
 
 	return (r.cfg.MarginTop + localY) * pt2mm
 }
 
 // renderBox recursively renders a box.
 func (r *PDFRenderer) renderBox(box *layout.Box) {
-	if box == nil {
+	if box == nil || r.err != nil {
 		return
+	}
+	r.boxCounter++
+	if r.cfg.Context != nil && r.boxCounter%ctxCheckInterval == 0 {
+		if err := r.cfg.Context.Err(); err != nil {
+			r.err = err
+			return
+		}
 	}
 
 	// Page breaks are now handled by toPageY via pageBreakOffsets.
@@ -197,11 +285,70 @@ func (r *PDFRenderer) renderBox(box *layout.Box) {
 		if box.Style != nil && hasVisualStyle(box) {
 			r.drawBoxDecoration(box)
 		}
-		// Render children
-		for _, child := range box.Children {
-			r.renderBox(child)
-		}
+		r.renderChildren(box.Children)
 	}
+}
+
+// renderChildren renders child boxes, drawing consecutive words of the same
+// line and style as a single text run.
+func (r *PDFRenderer) renderChildren(children []*layout.Box) {
+	for i := 0; i < len(children); i++ {
+		child := children[i]
+		if child.Type != layout.TextBox || r.err != nil {
+			r.renderBox(child)
+			continue
+		}
+		end := r.textRunEnd(children, i)
+		if end == i {
+			r.renderBox(child)
+			continue
+		}
+		words := make([]string, 0, end-i+1)
+		for _, b := range children[i : end+1] {
+			words = append(words, b.Text)
+		}
+		last := children[end]
+		run := *child
+		run.Text = strings.Join(words, " ")
+		run.Width = last.X + last.Width - child.X
+		r.renderBox(&run)
+		i = end
+	}
+}
+
+// textRunEnd returns the index of the last text box that can be merged with
+// children[start]: same style, same line, and separated from its predecessor
+// by exactly one space, so drawing them as one string with spaces puts every
+// word where layout placed it.
+func (r *PDFRenderer) textRunEnd(children []*layout.Box, start int) int {
+	first := children[start]
+	if first.Style == nil || r.cfg.FontManager == nil {
+		return start
+	}
+	s := first.Style
+	if s.WhiteSpace == "pre" || s.WhiteSpace == "pre-wrap" {
+		return start
+	}
+	fontSize := s.FontSize.ToPoints(12, r.cfg.ContentWidth)
+	if fontSize <= 0 {
+		fontSize = 12
+	}
+	space := r.cfg.FontManager.SpaceWidth(s.FontFamily, font.FontStyle{
+		Family: s.FontFamily, Bold: s.FontWeight >= 700, Italic: s.FontStyle == "italic",
+	}, fontSize)
+
+	end := start
+	for j := start + 1; j < len(children); j++ {
+		prev, next := children[j-1], children[j]
+		if next.Type != layout.TextBox || next.Style != s || next.Y != first.Y || next.Text == "" {
+			break
+		}
+		if math.Abs(next.X-(prev.X+prev.Width+space)) > 0.01 {
+			break
+		}
+		end = j
+	}
+	return end
 }
 
 // renderText renders a text box.
@@ -223,21 +370,9 @@ func (r *PDFRenderer) renderText(box *layout.Box) {
 	y := r.toPageY(box.Y)
 
 	// Setup font (must come after toPageY so it targets the correct page)
-	fontFamily := font.MapFontFamily(s.FontFamily)
-	fontStyle := ""
-	if s.FontWeight >= 700 {
-		fontStyle += "B"
-	}
-	if s.FontStyle == "italic" {
-		fontStyle += "I"
-	}
+	fontFamily, fontStyle, isCustom := r.resolveFont(s)
 	if s.TextDecoration == "underline" {
 		fontStyle += "U"
-	}
-
-	isCustom := r.cfg.FontManager != nil && r.cfg.FontManager.IsCustomFont(s.FontFamily)
-	if isCustom {
-		fontFamily = s.FontFamily
 	}
 
 	r.pdf.SetFont(fontFamily, fontStyle, fontSize)
@@ -265,6 +400,24 @@ func (r *PDFRenderer) renderText(box *layout.Box) {
 	}
 }
 
+// resolveFont returns the fpdf family/style for a computed style, picking the
+// first available family from the CSS font-family list.
+func (r *PDFRenderer) resolveFont(s *style.ComputedStyle) (family, fontStyle string, custom bool) {
+	bold := s.FontWeight >= 700
+	italic := s.FontStyle == "italic"
+	if r.cfg.FontManager != nil {
+		return r.cfg.FontManager.Resolve(s.FontFamily, bold, italic)
+	}
+	fontStyle = ""
+	if bold {
+		fontStyle += "B"
+	}
+	if italic {
+		fontStyle += "I"
+	}
+	return font.MapFontFamily(s.FontFamily), fontStyle, false
+}
+
 // renderImage renders an image.
 func (r *PDFRenderer) renderImage(box *layout.Box) {
 	if box.ImageData == nil || len(box.ImageData.Data) == 0 {
@@ -275,6 +428,16 @@ func (r *PDFRenderer) renderImage(box *layout.Box) {
 	y := r.toPageY(box.Y)
 	w := box.Width * pt2mm
 	h := box.Height * pt2mm
+
+	if name, ok := r.images[box.ImageData]; ok {
+		if name != "" {
+			r.pdf.ImageOptions(name, x, y, w, h, false, fpdf.ImageOptions{ImageType: box.ImageData.Format}, 0, "")
+			if r.pdf.Err() {
+				r.pdf.ClearError()
+			}
+		}
+		return
+	}
 
 	r.imgCounter++
 	imgName := fmt.Sprintf("img_%d", r.imgCounter)
@@ -298,13 +461,18 @@ func (r *PDFRenderer) renderImage(box *layout.Box) {
 		}, reader)
 	}()
 
+	if r.images == nil {
+		r.images = make(map[*image.ImageData]string)
+	}
 	if info == nil || r.pdf.Err() {
 		// Image registration failed — skip this image silently
 		if r.pdf.Err() {
 			r.pdf.ClearError()
 		}
+		r.images[box.ImageData] = "" // do not retry for later uses
 		return
 	}
+	r.images[box.ImageData] = imgName
 
 	r.pdf.ImageOptions(imgName, x, y, w, h, false, fpdf.ImageOptions{
 		ImageType: box.ImageData.Format,
@@ -322,9 +490,21 @@ func (r *PDFRenderer) renderSVG(box *layout.Box) {
 		return
 	}
 
+	// The SVG parser/renderer handles untrusted markup; a malformed document
+	// must not take down the whole conversion.
+	defer func() {
+		if rec := recover(); rec != nil && r.pdf.Err() {
+			r.pdf.ClearError()
+		}
+	}()
+
 	svgData, err := svg.Parse(box.SVGContent)
 	if err != nil {
 		return
+	}
+
+	if box.Style != nil {
+		svgData.Color = [3]int{box.Style.Color.R, box.Style.Color.G, box.Style.Color.B}
 	}
 
 	x := r.toPageX(box.X)
@@ -390,17 +570,14 @@ func (r *PDFRenderer) renderListItem(box *layout.Box) {
 		default:
 			// Numbered markers or other text markers — render as text
 			// toPageY already activated the correct page above via markerY calculation
-			fontFamily := font.MapFontFamily(s.FontFamily)
-			r.pdf.SetFont(fontFamily, "", fontSize)
+			fontFamily, fontStyle, _ := r.resolveFont(s)
+			r.pdf.SetFont(fontFamily, fontStyle, fontSize)
 			r.pdf.SetTextColor(s.Color.R, s.Color.G, s.Color.B)
 			r.pdf.Text(markerX, markerY, box.ListMarker)
 		}
 	}
 
-	// Render children
-	for _, child := range box.Children {
-		r.renderBox(child)
-	}
+	r.renderChildren(box.Children)
 }
 
 // drawBullet draws a circular bullet marker.
@@ -475,14 +652,9 @@ func (r *PDFRenderer) drawBoxDecoration(box *layout.Box) {
 		bh := sliceHeight * pt2mm
 
 		// Switch to the correct page
-		targetPage := page + 1
-		if targetPage > r.pageNum {
-			for r.pageNum < targetPage {
-				r.pdf.AddPage()
-				r.pageNum++
-			}
+		if !r.setPage(page + 1) {
+			return
 		}
-		r.pdf.SetPage(targetPage)
 
 		// Draw background
 		if box.Style != nil {
@@ -550,19 +722,35 @@ func (r *PDFRenderer) drawBoxRect(box *layout.Box, bx, by, bw, bh float64) {
 	r.drawBorders(box, bx, by, bw, bh)
 }
 
+// prepareBreakOffsets precomputes the data used by effectiveY.
+func (r *PDFRenderer) prepareBreakOffsets() {
+	n := len(r.pageBreakOffsets)
+	r.breakPrefixMax = make([]float64, n)
+	r.breakCumOffset = make([]float64, n)
+	cumulative, max := 0.0, math.Inf(-1)
+	for i, breakY := range r.pageBreakOffsets {
+		if breakY > max {
+			max = breakY
+		}
+		r.breakPrefixMax[i] = max
+		posOnPage := (breakY + cumulative) - float64(int((breakY+cumulative)/r.pageContentHeight))*r.pageContentHeight
+		cumulative += r.pageContentHeight - posOnPage
+		r.breakCumOffset[i] = cumulative
+	}
+}
+
 // effectiveY converts a layout Y to the effective Y (accounting for page breaks)
 // without side effects (doesn't add pages).
+//
+// Breaks are processed in document order up to the first one at or below y;
+// the prefix maximum finds that break with a binary search.
 func (r *PDFRenderer) effectiveY(y float64) float64 {
-	cumulativeOffset := 0.0
-	for _, breakY := range r.pageBreakOffsets {
-		if y <= breakY {
-			break
-		}
-		posOnPage := (breakY + cumulativeOffset) - float64(int((breakY+cumulativeOffset)/r.pageContentHeight))*r.pageContentHeight
-		padding := r.pageContentHeight - posOnPage
-		cumulativeOffset += padding
+	// Number of leading breaks with breakY < y.
+	n := sort.Search(len(r.breakPrefixMax), func(i int) bool { return r.breakPrefixMax[i] >= y })
+	if n == 0 {
+		return y
 	}
-	return y + cumulativeOffset
+	return y + r.breakCumOffset[n-1]
 }
 
 // drawBorders draws borders on a box.

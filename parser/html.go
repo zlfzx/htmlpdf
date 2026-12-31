@@ -121,6 +121,7 @@ type StylesheetLoader func(url string) (string, error)
 // ExtractStylesWithLoader extracts all CSS from the document, using a loader for external stylesheets.
 func ExtractStylesWithLoader(doc *Document, loader StylesheetLoader, baseURL string) []Stylesheet {
 	var sheets []Stylesheet
+	state := &importState{visited: make(map[string]bool)}
 
 	// Walk the tree looking for <link> and <style> elements
 	walkElement(doc.Root, func(el *Element) {
@@ -129,11 +130,12 @@ func ExtractStylesWithLoader(doc *Document, loader StylesheetLoader, baseURL str
 			href := el.Attributes["href"]
 			if rel == "stylesheet" && href != "" && loader != nil {
 				resolvedURL := resolveURL(baseURL, href)
+				state.visited[resolvedURL] = true
 				css, err := loader(resolvedURL)
 				if err == nil && css != "" {
 					sheet := ParseCSS(css)
 					// Process @imports recursively
-					sheets = append(sheets, resolveImports(sheet, loader, resolvedURL)...)
+					sheets = append(sheets, resolveImports(sheet, loader, resolvedURL, 0, state)...)
 					sheets = append(sheets, sheet)
 				}
 			}
@@ -149,7 +151,7 @@ func ExtractStylesWithLoader(doc *Document, loader StylesheetLoader, baseURL str
 				sheet := ParseCSS(css)
 				// Process @imports
 				if loader != nil {
-					sheets = append(sheets, resolveImports(sheet, loader, baseURL)...)
+					sheets = append(sheets, resolveImports(sheet, loader, baseURL, 0, state)...)
 				}
 				sheets = append(sheets, sheet)
 			}
@@ -159,18 +161,40 @@ func ExtractStylesWithLoader(doc *Document, loader StylesheetLoader, baseURL str
 	return sheets
 }
 
-// resolveImports loads all @import stylesheets recursively.
-func resolveImports(sheet Stylesheet, loader StylesheetLoader, baseURL string) []Stylesheet {
+const (
+	// maxImportDepth bounds @import nesting.
+	maxImportDepth = 10
+	// maxImports bounds the total number of @import loads per document.
+	maxImports = 100
+)
+
+// importState tracks @import loading across a whole document so that cyclic
+// or exploding imports cannot recurse forever.
+type importState struct {
+	visited map[string]bool
+	loads   int
+}
+
+// resolveImports loads all @import stylesheets recursively. Already-loaded
+// URLs are skipped, and nesting depth and total loads are bounded.
+func resolveImports(sheet Stylesheet, loader StylesheetLoader, baseURL string, depth int, state *importState) []Stylesheet {
+	if depth >= maxImportDepth {
+		return nil
+	}
 	var imported []Stylesheet
 	for _, importURL := range sheet.Imports {
 		resolvedURL := resolveURL(baseURL, importURL)
+		if state.visited[resolvedURL] || state.loads >= maxImports {
+			continue
+		}
+		state.visited[resolvedURL] = true
+		state.loads++
 		css, err := loader(resolvedURL)
 		if err != nil || css == "" {
 			continue
 		}
 		importedSheet := ParseCSS(css)
-		// Recursively resolve imports (with depth limit)
-		imported = append(imported, resolveImports(importedSheet, loader, resolvedURL)...)
+		imported = append(imported, resolveImports(importedSheet, loader, resolvedURL, depth+1, state)...)
 		imported = append(imported, importedSheet)
 	}
 	return imported
@@ -254,6 +278,18 @@ func (e *Element) GetInlineStyle() string {
 		return presStyle
 	}
 	return inlineStyle
+}
+
+// StyleAttribute returns the value of the style attribute only.
+func (e *Element) StyleAttribute() string {
+	return e.Attributes["style"]
+}
+
+// PresentationalStyle returns CSS declarations derived from HTML
+// presentational attributes (align, bgcolor, width, cellpadding, ...).
+// Per CSS 2.1 §6.4.4 these rank below all author style sheets.
+func (e *Element) PresentationalStyle() string {
+	return e.presentationalStyle()
 }
 
 // presentationalStyle converts HTML 4.0 presentational attributes to CSS.

@@ -2,6 +2,7 @@ package layout
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/zlfzx/htmlpdf/style"
 )
@@ -662,11 +663,19 @@ func extractTextContent(node *style.StyledNode) string {
 	if node.IsText {
 		return node.Text
 	}
-	var result string
-	for _, child := range node.Children {
-		result += extractTextContent(child)
+	var sb strings.Builder
+	appendTextContent(&sb, node)
+	return sb.String()
+}
+
+func appendTextContent(sb *strings.Builder, node *style.StyledNode) {
+	if node.IsText {
+		sb.WriteString(node.Text)
+		return
 	}
-	return result
+	for _, child := range node.Children {
+		appendTextContent(sb, child)
+	}
 }
 
 func collectTableRows(node *style.StyledNode) []*style.StyledNode {

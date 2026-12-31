@@ -3,15 +3,14 @@ package image
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
-	"io"
-	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
+
+	"github.com/zlfzx/htmlpdf/internal/resource"
 
 	imgpkg "image"
 	_ "image/gif"
@@ -29,28 +28,51 @@ type ImageData struct {
 	HeightPt float64
 }
 
+// MaxPixels is the largest image (width × height) that will be embedded.
+// Decoding an image needs memory proportional to its pixel count, so this
+// guards against decompression bombs (a tiny file declaring huge dimensions).
+const MaxPixels = 50_000_000
+
+// Fetcher loads the raw bytes of a non-data-URI image source (URL or path).
+// contentType may be empty when unknown.
+type Fetcher func(src string) (data []byte, contentType string, err error)
+
 // Loader handles loading images from different sources.
 type Loader struct {
-	mu       sync.RWMutex
-	cache    map[string]*ImageData
-	baseURL  string
-	basePath string
-	enabled  bool
-	dpi      float64
-	client   *http.Client
+	mu      sync.RWMutex
+	cache   map[string]cacheEntry
+	enabled bool
+	dpi     float64
+	fetch   Fetcher
 }
 
-// NewLoader creates a new image loader.
+// cacheEntry caches both successes and failures, so a source that is slow
+// or blocked is attempted only once per conversion.
+type cacheEntry struct {
+	data *ImageData
+	err  error
+}
+
+// NewLoader creates a new image loader that reads local files (relative to
+// basePath) and http(s) URLs without restrictions. baseURL is unused and kept
+// for API compatibility.
 func NewLoader(baseURL, basePath string, dpi float64, enabled bool) *Loader {
+	f := resource.New(context.Background(), resource.Policy{
+		AllowRemote: true,
+		AllowLocal:  true,
+		BasePath:    basePath,
+	})
+	return NewLoaderWithFetcher(f.Fetch, dpi, enabled)
+}
+
+// NewLoaderWithFetcher creates an image loader that uses fetch for every
+// source except data URIs.
+func NewLoaderWithFetcher(fetch Fetcher, dpi float64, enabled bool) *Loader {
 	return &Loader{
-		cache:    make(map[string]*ImageData),
-		baseURL:  baseURL,
-		basePath: basePath,
-		enabled:  enabled,
-		dpi:      dpi,
-		client: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+		cache:   make(map[string]cacheEntry),
+		enabled: enabled,
+		dpi:     dpi,
+		fetch:   fetch,
 	}
 }
 
@@ -64,7 +86,7 @@ func (l *Loader) Load(src string) (*ImageData, error) {
 	l.mu.RLock()
 	if cached, ok := l.cache[src]; ok {
 		l.mu.RUnlock()
-		return cached, nil
+		return cached.data, cached.err
 	}
 	l.mu.RUnlock()
 
@@ -73,22 +95,15 @@ func (l *Loader) Load(src string) (*ImageData, error) {
 
 	if strings.HasPrefix(src, "data:") {
 		data, err = l.loadBase64(src)
-	} else if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
-		data, err = l.loadURL(src)
 	} else {
-		data, err = l.loadFile(src)
+		data, err = l.loadFetched(src)
 	}
 
-	if err != nil {
-		return nil, err
-	}
-
-	// Cache the result
 	l.mu.Lock()
-	l.cache[src] = data
+	l.cache[src] = cacheEntry{data: data, err: err}
 	l.mu.Unlock()
 
-	return data, nil
+	return data, err
 }
 
 // loadBase64 loads an image from a data URI (e.g., data:image/png;base64,...)
@@ -140,45 +155,16 @@ func (l *Loader) loadBase64(src string) (*ImageData, error) {
 	return l.processImageBytes(decoded, format)
 }
 
-// loadURL loads an image from an HTTP(S) URL.
-func (l *Loader) loadURL(src string) (*ImageData, error) {
-	resp, err := l.client.Get(src)
+// loadFetched loads an image from a URL or file path via the fetcher.
+func (l *Loader) loadFetched(src string) (*ImageData, error) {
+	if l.fetch == nil {
+		return nil, fmt.Errorf("no image fetcher configured")
+	}
+	data, contentType, err := l.fetch(src)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch image from URL %s: %w", src, err)
+		return nil, fmt.Errorf("failed to load image %s: %w", src, err)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d fetching image: %s", resp.StatusCode, src)
-	}
-
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read image response: %w", err)
-	}
-
-	// Determine format from content-type or URL
-	format := detectFormat(resp.Header.Get("Content-Type"), src)
-
-	return l.processImageBytes(data, format)
-}
-
-// loadFile loads an image from the filesystem.
-func (l *Loader) loadFile(src string) (*ImageData, error) {
-	path := src
-	if !filepath.IsAbs(path) {
-		if l.basePath != "" {
-			path = filepath.Join(l.basePath, path)
-		}
-	}
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read image file %s: %w", path, err)
-	}
-
-	format := detectFormatFromExt(path)
-	return l.processImageBytes(data, format)
+	return l.processImageBytes(data, detectFormat(contentType, src))
 }
 
 // processImageBytes decodes raw image bytes and computes dimensions.
@@ -196,6 +182,10 @@ func (l *Loader) processImageBytes(data []byte, format string) (*ImageData, erro
 			WidthPt:  75,
 			HeightPt: 75,
 		}, nil
+	}
+
+	if int64(config.Width)*int64(config.Height) > MaxPixels {
+		return nil, fmt.Errorf("image is %dx%d pixels, limit is %d pixels", config.Width, config.Height, MaxPixels)
 	}
 
 	// Convert pixels to points (at configured DPI)

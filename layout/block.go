@@ -2,11 +2,15 @@ package layout
 
 import (
 	"fmt"
+	"html"
+	"sort"
 	"strings"
 
 	"github.com/zlfzx/htmlpdf/font"
 	"github.com/zlfzx/htmlpdf/image"
+	"github.com/zlfzx/htmlpdf/parser"
 	"github.com/zlfzx/htmlpdf/style"
+	"github.com/zlfzx/htmlpdf/svg"
 )
 
 // layoutContext holds state during the layout process.
@@ -17,6 +21,9 @@ type layoutContext struct {
 	// pageBreakYs tracks Y positions where explicit page breaks occur.
 	// Used by table layout to correctly compute page-relative positions.
 	pageBreakYs []float64
+	// listIndex caches the 1-based position of each <li> among its
+	// siblings, computed once per list.
+	listIndex map[*parser.Element]map[*parser.Element]int
 }
 
 // BuildLayoutTree takes a styled tree and produces a layout tree with computed positions.
@@ -297,49 +304,61 @@ func (ctx *layoutContext) layoutImage(parent *Box, node *style.StyledNode, box *
 }
 
 // layoutSVG handles <svg> element layout.
+//
+// Sizing follows the replaced-element rules browsers use: CSS width/height
+// win over the width/height attributes; a missing dimension is derived from
+// the viewBox aspect ratio; without any size information the default is
+// 300x150 CSS pixels. Attribute lengths without a unit are CSS pixels.
 func (ctx *layoutContext) layoutSVG(parent *Box, node *style.StyledNode, box *Box, containerWidth, startX, startY float64) float64 {
 	box.Type = SVGBox
 	s := &node.Style
 	fontSize := ctx.fontSize(s, containerWidth)
 
-	// Determine SVG dimensions from attributes or CSS
-	svgWidth := 300.0 // default
-	svgHeight := 150.0
-
+	var attrs map[string]string
 	if node.Element != nil {
-		if w := node.Element.Attributes["width"]; w != "" {
-			svgWidth = parseAttrNumber(w)
-		}
-		if h := node.Element.Attributes["height"]; h != "" {
-			svgHeight = parseAttrNumber(h)
-		}
-		// viewBox can also provide dimensions
-		if vb := node.Element.Attributes["viewbox"]; vb != "" && svgWidth == 300 {
-			parts := strings.Fields(strings.ReplaceAll(vb, ",", " "))
-			if len(parts) == 4 {
-				svgWidth = parseAttrNumber(parts[2])
-				svgHeight = parseAttrNumber(parts[3])
-			}
-		}
+		attrs = node.Element.Attributes
 	}
-
-	// Apply CSS width/height overrides
+	width, hasW := svgAttrLength(attrAny(attrs, "width"), fontSize, containerWidth)
+	height, hasH := svgAttrLength(attrAny(attrs, "height"), fontSize, 0)
 	if !s.Width.IsZero() && !s.Width.IsAuto() {
-		svgWidth = s.Width.ToPoints(fontSize, containerWidth)
+		width, hasW = s.Width.ToPoints(fontSize, containerWidth), true
 	}
 	if !s.Height.IsZero() && !s.Height.IsAuto() {
-		svgHeight = s.Height.ToPoints(fontSize, containerWidth)
+		height, hasH = s.Height.ToPoints(fontSize, containerWidth), true
 	}
 
-	// Constrain to container
-	if svgWidth > containerWidth {
-		ratio := containerWidth / svgWidth
-		svgWidth = containerWidth
-		svgHeight *= ratio
+	vb, hasVB := svg.ParseViewBox(attrAny(attrs, "viewBox"))
+	switch {
+	case hasW && hasH:
+	case hasW && hasVB:
+		height = width * vb[3] / vb[2]
+	case hasH && hasVB:
+		width = height * vb[2] / vb[3]
+	case hasVB:
+		width, height = vb[2]*pxToPt, vb[3]*pxToPt
+	default:
+		if !hasW {
+			width = 300 * pxToPt
+		}
+		if !hasH {
+			height = 150 * pxToPt
+		}
 	}
 
-	box.Width = svgWidth
-	box.Height = svgHeight
+	// Constrain to container, keeping the aspect ratio
+	if width > containerWidth && width > 0 {
+		height *= containerWidth / width
+		width = containerWidth
+	}
+	if width < 0 {
+		width = 0
+	}
+	if height < 0 {
+		height = 0
+	}
+
+	box.Width = width
+	box.Height = height
 
 	// Store raw SVG content for rendering
 	if node.Element != nil {
@@ -350,50 +369,91 @@ func (ctx *layoutContext) layoutSVG(parent *Box, node *style.StyledNode, box *Bo
 	return startY + box.MarginTop + box.BorderTop + box.PaddingTop + box.Height + box.PaddingBottom + box.BorderBottom + box.MarginBottom
 }
 
-// reconstructSVG reconstructs SVG XML from the styled node tree.
-func reconstructSVG(node *style.StyledNode) string {
-	if node.Element == nil {
-		return ""
+// pxToPt converts CSS pixels to points.
+const pxToPt = 0.75
+
+// attrAny looks up an attribute case-insensitively. The HTML parser keeps
+// SVG attribute names in their camel-case form (e.g. "viewBox").
+func attrAny(attrs map[string]string, name string) string {
+	if v, ok := attrs[name]; ok {
+		return v
 	}
+	for k, v := range attrs {
+		if strings.EqualFold(k, name) {
+			return v
+		}
+	}
+	return ""
+}
+
+// svgAttrLength parses an SVG width/height attribute into points. Unitless
+// numbers are CSS pixels. Percentages resolve against percentBase; with a
+// zero base they are treated as unspecified.
+func svgAttrLength(v string, fontSize, percentBase float64) (float64, bool) {
+	v = strings.TrimSpace(v)
+	if v == "" || v == "auto" {
+		return 0, false
+	}
+	if strings.HasSuffix(v, "%") && percentBase <= 0 {
+		return 0, false
+	}
+	val := style.ParseValue(v)
+	if val.Unit == "auto" || (val.Number == 0 && val.Unit != "px") {
+		return 0, false
+	}
+	return val.ToPoints(fontSize, percentBase), true
+}
+
+// reconstructSVG serializes the SVG subtree back to markup for the SVG
+// renderer. Attribute values and text are escaped, and attributes are
+// written in a stable order.
+func reconstructSVG(node *style.StyledNode) string {
 	var sb strings.Builder
+	writeSVGNode(&sb, node, 0)
+	return sb.String()
+}
+
+func writeSVGNode(sb *strings.Builder, node *style.StyledNode, depth int) {
+	if node.Element == nil || depth > maxSVGDepth {
+		return
+	}
+	el := node.Element
 	sb.WriteString("<")
-	sb.WriteString(node.Element.Tag)
-	for k, v := range node.Element.Attributes {
-		if k == "style" || k == "class" || k == "id" {
+	sb.WriteString(el.Tag)
+	keys := make([]string, 0, len(el.Attributes))
+	for k := range el.Attributes {
+		if k == "class" {
 			continue
 		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
 		sb.WriteString(" ")
 		sb.WriteString(k)
-		sb.WriteString("=\"")
-		sb.WriteString(v)
-		sb.WriteString("\"")
+		sb.WriteString(`="`)
+		sb.WriteString(html.EscapeString(el.Attributes[k]))
+		sb.WriteString(`"`)
 	}
-	if len(node.Children) == 0 && !node.IsText {
+	if len(node.Children) == 0 {
 		sb.WriteString("/>")
-		return sb.String()
+		return
 	}
 	sb.WriteString(">")
 	for _, child := range node.Children {
 		if child.IsText {
-			sb.WriteString(child.Text)
+			sb.WriteString(html.EscapeString(child.Text))
 		} else {
-			sb.WriteString(reconstructSVG(child))
+			writeSVGNode(sb, child, depth+1)
 		}
 	}
 	sb.WriteString("</")
-	sb.WriteString(node.Element.Tag)
+	sb.WriteString(el.Tag)
 	sb.WriteString(">")
-	return sb.String()
 }
 
-func parseAttrNumber(s string) float64 {
-	s = strings.TrimSpace(s)
-	s = strings.TrimSuffix(s, "px")
-	s = strings.TrimSuffix(s, "pt")
-	var v float64
-	fmt.Sscanf(s, "%f", &v)
-	return v
-}
+// maxSVGDepth bounds recursion when serializing deeply nested SVG.
+const maxSVGDepth = 256
 
 // layoutBlockChildren lays out block-level children sequentially.
 func (ctx *layoutContext) layoutBlockChildren(parent *Box, node *style.StyledNode, contentX, cursorY, containerWidth, parentFontSize float64) float64 {
@@ -522,6 +582,15 @@ func applyTextAlign(boxes []*Box, contentX, containerWidth float64, align string
 		}
 
 		found := false
+		// Boxes arrive in line order, so the current line is almost always
+		// the last one; check it first to keep grouping linear.
+		if n := len(lines); n > 0 && box.Y >= lines[n-1].y-0.5 && box.Y <= lines[n-1].y+0.5 {
+			lines[n-1].boxes = append(lines[n-1].boxes, box)
+			if right := box.X + box.Width; right > lines[n-1].maxRight {
+				lines[n-1].maxRight = right
+			}
+			continue
+		}
 		for i := range lines {
 			// Same line if Y is within 0.5pt tolerance
 			if box.Y >= lines[i].y-0.5 && box.Y <= lines[i].y+0.5 {
@@ -745,48 +814,24 @@ func (ctx *layoutContext) getListMarker(node *style.StyledNode, s *style.Compute
 	case "square":
 		return "\u25aa"
 	case "decimal":
-		if node.Element != nil && node.Element.Parent != nil {
-			idx := 0
-			for _, child := range node.Element.Parent.Children {
-				if child.Type == 0 && child.Element != nil && child.Element.Tag == "li" {
-					idx++
-					if child.Element == node.Element {
-						return fmt.Sprintf("%d.", idx)
-					}
-				}
-			}
+		if idx := ctx.listItemIndex(node.Element); idx > 0 {
+			return fmt.Sprintf("%d.", idx)
 		}
 		return "1."
 	case "lower-alpha":
-		if node.Element != nil && node.Element.Parent != nil {
-			idx := 0
-			for _, child := range node.Element.Parent.Children {
-				if child.Type == 0 && child.Element != nil && child.Element.Tag == "li" {
-					idx++
-					if child.Element == node.Element {
-						if idx <= 26 {
-							return string(rune('a'+idx-1)) + "."
-						}
-						return fmt.Sprintf("%d.", idx)
-					}
-				}
+		if idx := ctx.listItemIndex(node.Element); idx > 0 {
+			if idx <= 26 {
+				return string(rune('a'+idx-1)) + "."
 			}
+			return fmt.Sprintf("%d.", idx)
 		}
 		return "a."
 	case "upper-alpha":
-		if node.Element != nil && node.Element.Parent != nil {
-			idx := 0
-			for _, child := range node.Element.Parent.Children {
-				if child.Type == 0 && child.Element != nil && child.Element.Tag == "li" {
-					idx++
-					if child.Element == node.Element {
-						if idx <= 26 {
-							return string(rune('A'+idx-1)) + "."
-						}
-						return fmt.Sprintf("%d.", idx)
-					}
-				}
+		if idx := ctx.listItemIndex(node.Element); idx > 0 {
+			if idx <= 26 {
+				return string(rune('A'+idx-1)) + "."
 			}
+			return fmt.Sprintf("%d.", idx)
 		}
 		return "A."
 	case "none":
@@ -794,6 +839,30 @@ func (ctx *layoutContext) getListMarker(node *style.StyledNode, s *style.Compute
 	default:
 		return "\u2022"
 	}
+}
+
+// listItemIndex returns the 1-based position of li among the <li> children
+// of its parent, or 0 if unknown. Positions are computed once per parent.
+func (ctx *layoutContext) listItemIndex(li *parser.Element) int {
+	if li == nil || li.Parent == nil {
+		return 0
+	}
+	if ctx.listIndex == nil {
+		ctx.listIndex = make(map[*parser.Element]map[*parser.Element]int)
+	}
+	positions, ok := ctx.listIndex[li.Parent]
+	if !ok {
+		positions = make(map[*parser.Element]int)
+		idx := 0
+		for _, child := range li.Parent.Children {
+			if child.Type == parser.ElementNode && child.Element != nil && child.Element.Tag == "li" {
+				idx++
+				positions[child.Element] = idx
+			}
+		}
+		ctx.listIndex[li.Parent] = positions
+	}
+	return positions[li]
 }
 
 func getBoxType(s *style.ComputedStyle) BoxType {

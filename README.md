@@ -22,7 +22,7 @@ A pure Go library for converting HTML+CSS to PDF **without a headless browser**.
 - **Inline styles** and `<style>` blocks
 - **Custom Fonts** — embed TTF fonts with full UTF-8/Unicode support
 - **Image Support** — base64 data URI, file path, and HTTP URL (PNG, JPEG, GIF)
-- **SVG Support** — inline SVG rendering (rect, circle, ellipse, line, polygon, path, text)
+- **SVG Support** — inline SVG rendering (shapes, paths with curves and arcs, text, transforms, viewBox)
 - **Template Engine** — integrates with Go `html/template`
 - **Auto Page Break** — long content automatically flows to the next page
 - **Table Pagination** — tables crossing page boundaries render correctly
@@ -96,6 +96,46 @@ converter := htmlpdf.New(htmlpdf.Options{
     Subject:           "Generated Report",
 })
 ```
+
+## Security: Converting Untrusted HTML
+
+By default the converter loads any image or stylesheet the HTML references,
+from any URL or local path, the same way earlier versions did. That is fine
+for templates you control. If the HTML (or data rendered into it) comes from
+users, start from `SecureOptions()` and bound the total time with a context:
+
+```go
+opts := htmlpdf.SecureOptions()
+opts.BasePath = "/srv/app/pdf-assets" // optional: allow images/CSS from this directory only
+
+ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+defer cancel()
+
+err := htmlpdf.New(opts).ConvertContext(ctx, strings.NewReader(html), w)
+```
+
+`SecureOptions()` sets:
+
+| Option | Value | Effect |
+|---|---|---|
+| `DisableRemoteResources` | `true` | No `http://` / `https://` fetches (data URI images still work) |
+| `RestrictToBasePath` | `true` | Local files only inside `BasePath`; `..`, absolute paths and symlinks out of it are rejected. With an empty `BasePath`, no local files at all |
+| `BlockPrivateNetwork` | `true` | If you re-enable remote resources, loopback/private/link-local addresses (e.g. `169.254.169.254`) are refused, including after redirects |
+| `MaxResourceBytes` | 5 MiB | Per image or stylesheet |
+| `ResourceTimeout` | 10s | Per HTTP request |
+| `MaxPages` | 500 | Larger documents fail with `ErrTooManyPages` |
+
+These limits always apply, whatever the options:
+
+- At most 20 MiB per resource (`MaxResourceBytes`, set a negative value for no limit) and 10,000 pages (`MaxPages`, negative for no limit).
+- Images over 50 megapixels are skipped (decompression-bomb guard).
+- `@import` is limited to 10 levels and 100 files per document; cycles are skipped.
+- Only `http`, `https` and plain file paths are loaded; `file://` and other schemes are rejected.
+- `@page` rules that produce a page smaller than 36pt, larger than 200in, or with less than 18pt of content area are ignored.
+
+Blocked or failed resources are skipped, as in a browser; the conversion itself
+still succeeds. Errors wrap `ErrResourceBlocked` / `ErrResourceTooLarge` where
+they are surfaced.
 
 ## Custom Fonts (TTF)
 
@@ -195,6 +235,20 @@ data := map[string]interface{}{
 tmpl.RenderToFile(data, "invoice.pdf")
 ```
 
+Custom template functions must be passed when the template is created,
+because `html/template` resolves function names while parsing:
+
+```go
+funcs := template.FuncMap{"upper": strings.ToUpper}
+tmpl, err := htmlpdf.NewTemplate(converter, "invoice", `<h1>{{upper .Name}}</h1>`, funcs)
+
+// From files:
+tmpl, err = htmlpdf.NewTemplateFromFileWithFuncs(converter, funcs, "invoice.html", "footer.html")
+```
+
+`AddFunc` can only replace the implementation of a function that was already
+provided this way.
+
 ## Conversion Methods
 
 ```go
@@ -247,7 +301,22 @@ Inline SVG elements are rendered directly to PDF:
 </svg>
 ```
 
-Supported elements: `<rect>`, `<circle>`, `<ellipse>`, `<line>`, `<polygon>`, `<polyline>`, `<path>`, `<text>`, `<g>`.
+Supported:
+
+- Elements: `<rect>` (including rounded corners), `<circle>`, `<ellipse>`, `<line>`, `<polygon>`, `<polyline>`, `<path>`, `<text>`, `<g>`, `<a>`
+- All path commands, including cubic and quadratic curves (`C S Q T`) and arcs (`A`)
+- `viewBox` and `preserveAspectRatio`; content is clipped to the SVG box
+- `transform` (`matrix`, `translate`, `scale`, `rotate`, `skewX`, `skewY`)
+- Presentation attributes and the `style` attribute, inherited from `<svg>` and `<g>`: `fill`, `stroke`, `stroke-width`, `fill-rule`, `stroke-linecap`, `stroke-linejoin`, `font-size`, `font-weight`, `font-style`, `text-anchor`, `display`, `visibility`
+- `currentColor` (takes the CSS `color` of the surrounding HTML), so icon sets such as Heroicons or Feather render correctly
+- Gradients are approximated by their first stop color
+
+Sizing follows browser rules: CSS `width`/`height` override the attributes,
+unitless attribute values are CSS pixels, and a missing dimension is derived
+from the `viewBox` aspect ratio.
+
+Not supported: `<use>`, `<image>`, `<clipPath>`, `<mask>`, `<pattern>`, filters,
+opacity, dash arrays, `<tspan>`, embedded `<style>` sheets.
 
 ## HTML Presentational Attributes
 
@@ -358,7 +427,7 @@ PDF Output
 | `px` | Pixels (0.75pt at 96dpi) |
 | `pt` | Points (1/72 inch) |
 | `em` | Relative to element font size |
-| `rem` | Relative to root font size (12pt) |
+| `rem` | Relative to the `<html>` font size (default: `DefaultFontSize`) |
 | `%` | Percentage of container |
 | `cm` | Centimeters |
 | `mm` | Millimeters |
@@ -433,7 +502,6 @@ Set `BaseURL` (for HTTP) or `BasePath` (for local files) in options so relative 
 - No per-page headers/footers (planned)
 - Complex selectors (`:nth-child`, attribute selectors) not yet supported
 - BMP image format not supported
-- SVG `<path>` with bezier curves is approximated as straight lines
 - No CSS `text-indent`, `letter-spacing`, `word-spacing`
 
 ## Roadmap

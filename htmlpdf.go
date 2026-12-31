@@ -5,16 +5,18 @@ package htmlpdf
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
-	"net/http"
+	"math"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/zlfzx/htmlpdf/font"
 	"github.com/zlfzx/htmlpdf/image"
+	"github.com/zlfzx/htmlpdf/internal/resource"
 	"github.com/zlfzx/htmlpdf/layout"
 	"github.com/zlfzx/htmlpdf/parser"
 	"github.com/zlfzx/htmlpdf/render"
@@ -91,7 +93,68 @@ type Options struct {
 
 	// Subject metadata for the PDF document
 	Subject string
+
+	// --- Resource loading (images, <link> stylesheets, @import) ---
+	//
+	// The zero values keep the permissive behavior of earlier versions.
+	// For HTML you do not fully control, start from SecureOptions().
+
+	// DisableRemoteResources blocks http:// and https:// resources.
+	DisableRemoteResources bool
+
+	// DisableLocalFiles blocks reading resources from the filesystem.
+	DisableLocalFiles bool
+
+	// RestrictToBasePath only allows local files inside BasePath; "..",
+	// absolute paths and symlinks leading outside it are rejected. With an
+	// empty BasePath all local files are rejected.
+	RestrictToBasePath bool
+
+	// BlockPrivateNetwork rejects remote resources on loopback, private,
+	// link-local and other non-public addresses (e.g. 127.0.0.1, 10.0.0.0/8,
+	// 169.254.169.254). The resolved IP of every connection is checked,
+	// including redirects. HTTP proxies from the environment are not used.
+	BlockPrivateNetwork bool
+
+	// MaxResourceBytes limits the size of a single image or stylesheet.
+	// 0 means DefaultMaxResourceBytes; a negative value means unlimited.
+	MaxResourceBytes int64
+
+	// ResourceTimeout limits a single HTTP request. 0 means 30 seconds.
+	// Use ConvertContext to bound the whole conversion.
+	ResourceTimeout time.Duration
+
+	// MaxPages limits the number of pages in the output; exceeding it
+	// returns ErrTooManyPages. 0 means DefaultMaxPages; a negative value
+	// means unlimited.
+	MaxPages int
 }
+
+// Limits applied when the corresponding Options field is zero.
+const (
+	DefaultMaxResourceBytes int64 = 20 << 20 // 20 MiB
+	DefaultMaxPages               = 10000
+)
+
+// Page geometry limits, in points. Page sizes and margins outside these
+// bounds are rejected (from Options) or ignored (from CSS @page rules).
+const (
+	minPageDimension    = 36    // 0.5 inch
+	maxPageDimension    = 14400 // 200 inches, the PDF user-space limit
+	minContentDimension = 18    // 0.25 inch of usable area
+)
+
+var (
+	// ErrResourceBlocked is wrapped by errors for resources rejected by the
+	// loading policy.
+	ErrResourceBlocked = resource.ErrBlocked
+	// ErrResourceTooLarge is wrapped by errors for resources over MaxResourceBytes.
+	ErrResourceTooLarge = resource.ErrTooLarge
+	// ErrTooManyPages is returned when the document exceeds MaxPages.
+	ErrTooManyPages = render.ErrTooManyPages
+	// ErrInvalidPage is returned when the page size or margins are unusable.
+	ErrInvalidPage = errors.New("htmlpdf: invalid page size or margins")
+)
 
 // DefaultOptions returns a set of reasonable default options.
 func DefaultOptions() Options {
@@ -109,6 +172,24 @@ func DefaultOptions() Options {
 		EnableImages:      true,
 		DPI:               96,
 	}
+}
+
+// SecureOptions returns DefaultOptions hardened for untrusted HTML:
+// remote resources are disabled, local files are limited to BasePath (set
+// it to allow images or stylesheets from a directory), private networks are
+// blocked if remote loading is re-enabled, and resource size and page count
+// are capped. Data URI images keep working.
+//
+// Also bound the total time with ConvertContext.
+func SecureOptions() Options {
+	o := DefaultOptions()
+	o.DisableRemoteResources = true
+	o.RestrictToBasePath = true
+	o.BlockPrivateNetwork = true
+	o.MaxResourceBytes = 5 << 20
+	o.ResourceTimeout = 10 * time.Second
+	o.MaxPages = 500
+	return o
 }
 
 // Converter is the main entry point for HTML-to-PDF conversion.
@@ -153,21 +234,49 @@ func (c *Converter) ConvertString(html string, w io.Writer) error {
 
 // Convert reads HTML from r and writes the resulting PDF to w.
 func (c *Converter) Convert(r io.Reader, w io.Writer) error {
+	return c.ConvertContext(context.Background(), r, w)
+}
+
+// ConvertContext is like Convert but stops loading resources and rendering
+// once ctx is cancelled, returning ctx.Err().
+func (c *Converter) ConvertContext(ctx context.Context, r io.Reader, w io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	// Apply orientation
 	pageSize := c.opts.PageSize
+	if pageSize.Width == 0 && pageSize.Height == 0 {
+		pageSize = A4
+	}
 	if c.opts.Orientation == Landscape {
 		pageSize.Width, pageSize.Height = pageSize.Height, pageSize.Width
 	}
+	if err := validatePage(pageSize, c.opts.Margin); err != nil {
+		return err
+	}
+
+	fetcher := resource.New(ctx, c.resourcePolicy())
+	defer fetcher.Close()
 
 	// Step 1: Parse HTML into a document tree
 	doc, err := parser.ParseHTML(r)
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Step 2: Extract and parse stylesheets (inline styles + <style> blocks + <link> + @import)
-	cssLoader := newCSSLoader(c.opts.BaseURL, c.opts.BasePath)
+	cssLoader := func(url string) (string, error) {
+		data, _, err := fetcher.Fetch(url)
+		return string(data), err
+	}
 	stylesheets := parser.ExtractStylesWithLoader(doc, cssLoader, c.opts.BaseURL)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Step 2.5: Apply @page rules to override page options
 	pageSize, margin := c.applyPageRules(stylesheets, pageSize)
@@ -182,8 +291,7 @@ func (c *Converter) Convert(r io.Reader, w io.Writer) error {
 	contentWidth := pageSize.Width - margin.Left - margin.Right
 	contentHeight := pageSize.Height - margin.Top - margin.Bottom
 
-	// Create image loader
-	imgLoader := image.NewLoader(c.opts.BaseURL, c.opts.BasePath, c.opts.DPI, c.opts.EnableImages)
+	imgLoader := image.NewLoaderWithFetcher(fetcher.Fetch, c.opts.DPI, c.opts.EnableImages)
 
 	layoutTree := layout.BuildLayoutTree(styledTree, layout.Config{
 		ContainerWidth:  contentWidth,
@@ -191,6 +299,14 @@ func (c *Converter) Convert(r io.Reader, w io.Writer) error {
 		FontManager:     c.fontManager,
 		ImageLoader:     imgLoader,
 	})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	maxPages := c.opts.MaxPages
+	if maxPages == 0 {
+		maxPages = DefaultMaxPages
+	}
 
 	// Step 5: Render to PDF
 	renderer := render.NewPDFRenderer(render.Config{
@@ -204,13 +320,57 @@ func (c *Converter) Convert(r io.Reader, w io.Writer) error {
 		ContentHeight: contentHeight,
 		DPI:           c.opts.DPI,
 		FontManager:   c.fontManager,
+		MaxPages:      maxPages,
+		Context:       ctx,
 	})
 
 	return renderer.Render(layoutTree, w)
 }
 
+// resourcePolicy translates Options into a resource loading policy.
+func (c *Converter) resourcePolicy() resource.Policy {
+	maxBytes := c.opts.MaxResourceBytes
+	if maxBytes == 0 {
+		maxBytes = DefaultMaxResourceBytes
+	}
+	return resource.Policy{
+		AllowRemote:         !c.opts.DisableRemoteResources,
+		AllowLocal:          !c.opts.DisableLocalFiles,
+		BasePath:            c.opts.BasePath,
+		RestrictToBasePath:  c.opts.RestrictToBasePath,
+		BlockPrivateNetwork: c.opts.BlockPrivateNetwork,
+		MaxBytes:            maxBytes,
+		Timeout:             c.opts.ResourceTimeout,
+	}
+}
+
+// validatePage checks that a page size and margins leave a usable area.
+func validatePage(size PageSize, m Margin) error {
+	vals := []float64{size.Width, size.Height, m.Top, m.Right, m.Bottom, m.Left}
+	for _, v := range vals {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("%w: non-finite value", ErrInvalidPage)
+		}
+	}
+	if size.Width < minPageDimension || size.Height < minPageDimension ||
+		size.Width > maxPageDimension || size.Height > maxPageDimension {
+		return fmt.Errorf("%w: page %.2fx%.2fpt must be between %d and %d points per side",
+			ErrInvalidPage, size.Width, size.Height, minPageDimension, maxPageDimension)
+	}
+	if m.Top < 0 || m.Right < 0 || m.Bottom < 0 || m.Left < 0 {
+		return fmt.Errorf("%w: negative margin", ErrInvalidPage)
+	}
+	if size.Width-m.Left-m.Right < minContentDimension || size.Height-m.Top-m.Bottom < minContentDimension {
+		return fmt.Errorf("%w: margins leave less than %dpt of content area", ErrInvalidPage, minContentDimension)
+	}
+	return nil
+}
+
 // applyPageRules applies @page CSS rules to override page size and margins.
+// If the resulting page is unusable (see validatePage), the @page rules are
+// ignored and the configured page size and margins are kept.
 func (c *Converter) applyPageRules(sheets []parser.Stylesheet, pageSize PageSize) (PageSize, Margin) {
+	origSize, origMargin := pageSize, c.opts.Margin
 	margin := c.opts.Margin
 
 	for _, sheet := range sheets {
@@ -235,6 +395,9 @@ func (c *Converter) applyPageRules(sheets []parser.Stylesheet, pageSize PageSize
 		}
 	}
 
+	if validatePage(pageSize, margin) != nil {
+		return origSize, origMargin
+	}
 	return pageSize, margin
 }
 
@@ -340,48 +503,6 @@ func parseFloat(s string) float64 {
 	}
 	fmt.Sscanf(s, "%f", &v)
 	return v
-}
-
-// newCSSLoader creates a stylesheet loader that fetches CSS from URLs or files.
-func newCSSLoader(baseURL, basePath string) parser.StylesheetLoader {
-	return func(url string) (string, error) {
-		if strings.HasPrefix(url, "http://") || strings.HasPrefix(url, "https://") {
-			return fetchCSS(url)
-		}
-		return loadCSSFile(url, basePath)
-	}
-}
-
-// fetchCSS fetches a CSS file from an HTTP URL.
-func fetchCSS(url string) (string, error) {
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Get(url)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d fetching CSS: %s", resp.StatusCode, url)
-	}
-
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
-}
-
-// loadCSSFile loads a CSS file from the filesystem.
-func loadCSSFile(path, basePath string) (string, error) {
-	if !filepath.IsAbs(path) && basePath != "" {
-		path = filepath.Join(basePath, path)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
 }
 
 // ConvertFile reads an HTML file and writes the resulting PDF to outputPath.
