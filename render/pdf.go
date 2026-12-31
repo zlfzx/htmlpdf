@@ -45,6 +45,10 @@ type Config struct {
 	ContentHeight float64
 	DPI           float64
 	FontManager   *font.Manager
+	// Document metadata for the PDF Info dictionary. Empty values are omitted.
+	Title   string
+	Author  string
+	Subject string
 	// MaxPages limits the number of pages. <= 0 means unlimited.
 	MaxPages int
 	// Context, when set, aborts rendering once it is cancelled.
@@ -86,6 +90,30 @@ func NewPDFRenderer(cfg Config) *PDFRenderer {
 	}
 }
 
+// setInfo stores one Info-dictionary entry if the value is not empty. Purely
+// ASCII values are written as PDFDocEncoding literal strings so that simple
+// tools can grep them; anything else is stored as UTF-16BE, as the PDF
+// standard requires for characters outside PDFDocEncoding.
+func setInfo(set func(string, bool), value string) {
+	switch {
+	case value == "":
+		return
+	case isASCII(value):
+		set(value, false)
+	default:
+		set(value, true)
+	}
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] > 0x7F {
+			return false
+		}
+	}
+	return true
+}
+
 // Render renders the layout tree to PDF and writes to w.
 func (r *PDFRenderer) Render(root *layout.Box, w io.Writer) error {
 	pageWidthMM := r.cfg.PageWidth * pt2mm
@@ -105,6 +133,11 @@ func (r *PDFRenderer) Render(root *layout.Box, w io.Writer) error {
 
 	r.pdf.SetMargins(marginLeftMM, marginTopMM, marginRightMM)
 	r.pdf.SetAutoPageBreak(false, 0)
+
+	// Document metadata goes into the PDF Info dictionary.
+	setInfo(r.pdf.SetTitle, r.cfg.Title)
+	setInfo(r.pdf.SetAuthor, r.cfg.Author)
+	setInfo(r.pdf.SetSubject, r.cfg.Subject)
 
 	// Register custom fonts. fpdf joins font paths onto its font directory
 	// (default "."), which turns absolute paths into cwd-relative ones; an
