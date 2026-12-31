@@ -270,6 +270,56 @@ func TestNew_Options(t *testing.T) {
 	}
 }
 
+func TestConvertString_DocumentMetadata(t *testing.T) {
+	opts := DefaultOptions()
+	opts.Title = "Quarterly Report (Q4) \\ Final"
+	opts.Author = "John Doe"
+	opts.Subject = "Generated Report"
+
+	data, err := New(opts).ConvertToBytes("<html><body><p>Test</p></body></html>")
+	if err != nil {
+		t.Fatalf("ConvertToBytes failed: %v", err)
+	}
+
+	// ASCII values are written as literal strings; ( ) \ are escaped.
+	for _, want := range []string{
+		"/Title (Quarterly Report \\(Q4\\) \\\\ Final)",
+		"/Author (John Doe)",
+		"/Subject (Generated Report)",
+	} {
+		if !bytes.Contains(data, []byte(want)) {
+			t.Errorf("PDF Info dictionary lacks %q", want)
+		}
+	}
+}
+
+func TestConvertString_DocumentMetadataUTF8(t *testing.T) {
+	opts := DefaultOptions()
+	opts.Title = "Rapport annuel : été"
+
+	data, err := New(opts).ConvertToBytes("<html><body><p>Test</p></body></html>")
+	if err != nil {
+		t.Fatalf("ConvertToBytes failed: %v", err)
+	}
+
+	// Non-ASCII values are stored as UTF-16BE with a BOM (PDF 1.7 §7.9.2.2).
+	if !bytes.Contains(data, []byte("/Title (\xfe\xff\x00R\x00a\x00p\x00p\x00o\x00r\x00t")) {
+		t.Error("PDF Info dictionary lacks the UTF-16BE encoded title")
+	}
+}
+
+func TestConvertString_NoDocumentMetadata(t *testing.T) {
+	data, err := NewDefault().ConvertToBytes("<html><body><p>Test</p></body></html>")
+	if err != nil {
+		t.Fatalf("ConvertToBytes failed: %v", err)
+	}
+	for _, key := range []string{"/Title", "/Author", "/Subject"} {
+		if bytes.Contains(data, []byte(key+" (")) {
+			t.Errorf("PDF Info dictionary has %s although none was set", key)
+		}
+	}
+}
+
 func TestConvertString_LargeDocument(t *testing.T) {
 	// Generate a large HTML document with many paragraphs
 	var sb strings.Builder

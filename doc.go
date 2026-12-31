@@ -23,7 +23,13 @@ performing layout, and rendering directly to PDF.
 	    EnableImages:      true,
 	    BaseURL:           "https://example.com/",
 	    BasePath:          "./assets",
+	    Title:             "My Document",
 	})
+
+# Document Metadata
+
+Options.Title, Options.Author and Options.Subject are written to the PDF
+Info dictionary (non-ASCII values as UTF-16BE). Empty values are omitted.
 
 # Custom Fonts
 

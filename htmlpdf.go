@@ -320,6 +320,9 @@ func (c *Converter) ConvertContext(ctx context.Context, r io.Reader, w io.Writer
 		ContentHeight: contentHeight,
 		DPI:           c.opts.DPI,
 		FontManager:   c.fontManager,
+		Title:         c.opts.Title,
+		Author:        c.opts.Author,
+		Subject:       c.opts.Subject,
 		MaxPages:      maxPages,
 		Context:       ctx,
 	})

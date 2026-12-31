@@ -65,6 +65,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `font.Manager.Resolve`: picks the first available family from a CSS `font-family` list
 
 ### Fixed
+- `Options.Title`, `Options.Author` and `Options.Subject` are now written to the PDF
+  Info dictionary; they were documented but silently ignored
 - Malformed SVG colors such as `fill="rgb("` no longer panic
 - Cyclic or exploding `@import` chains are bounded (depth 10, 100 loads per document)
 - An unregistered `font-family` falls back to the default font instead of failing the
